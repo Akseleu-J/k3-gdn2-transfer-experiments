@@ -160,4 +160,19 @@ check('flops_grown_greater_than_base', fg_['total'] > fb_['total'])
 gm = trainable_mask(flat_grown, 'blocks', [2, 3])
 check('direct_mask_equals_staged_s3_mask', gm == mask)
 
+# (ix) INC-005 diagnostics: localization helpers and the no-remat switch keep the same parameter tree
+bad_d = np.asarray(rb['diag']).copy(); bad_d[3, 0, 3] = np.nan
+first = st.diag_first_bad(bad_d)
+check('diag_first_bad_orders_by_execution', first['block'] == 3 and first['row'] == 0 and first['field'] == 'rep' and st.diag_first_bad(np.asarray(rb['diag'])) is None)
+poisoned = {'block_0': {'a': jnp.zeros((2, 2))}, 'block_3': {'b': jnp.array([1.0, jnp.inf, jnp.nan])}}
+nb = st.nonfinite_by_block(poisoned)
+check('nonfinite_counted_per_block', nb['by_block'] == {'block_0': 0, 'block_3': 2} and nb['total'] == 2 and nb['worst'][0][0] == 'block_3/b', str(nb))
+st.REMAT = False
+no_remat = flatten_dict(jax.eval_shape(lambda r: StudentLM(cfg=GROWN).init(jax.random.PRNGKey(0), ids_small)['params'], jax.random.PRNGKey(0)), sep='/')
+st.REMAT = True
+check('no_remat_same_parameter_tree', set(no_remat) == set(gflat) and all(no_remat[k].shape == gflat[k].shape for k in gflat))
+healthy = st.diagnose_failure(grown_model, params_grown, {}, jnp.concatenate([batch, batch]), jnp.concatenate([batch, batch]), None)
+check('diagnose_failure_healthy_model_reports_nothing', healthy['summary']['A_first'] is None and healthy['summary']['C_first'] is None
+      and healthy['summary']['D_params_total'] == 0 and not any('error' in v for v in healthy.values() if isinstance(v, dict)), str(healthy['summary'])[:300])
+
 print(f'ALL {len(results)} STAGED-MODEL CHECKS PASS')

@@ -72,13 +72,38 @@ jobs:
           assert a['stages']['S1_base']['train_tokens'] == b['stages']['S1_base']['train_tokens'] == 2 * 8 * 16
           assert a['flops'] == b['flops']
           PY
+      - name: Rejected-step diagnostics (poisoned S3 step must fail and be localized) and no-remat run
+        env:
+          K3_STAGED_RUN: smoke
+          K3_S1_STEPS: 2
+          K3_S3_STEPS: 3
+          K3_SEQ: 16
+          K3_BATCH: 2
+        run: |
+          set +e
+          K3_TEST_NAN_AT=2 K3_STEP_DIAG=1 K3_ARTIFACTS=.qa_nan python staged_transfer.py; code=$?
+          set -e
+          test "$code" -ne 0
+          K3_REMAT=0 K3_STEP_DIAG=1 K3_ARTIFACTS=.qa_noremat python staged_transfer.py
+          python - <<'PY'
+          import json
+          r = json.load(open('.qa_nan/report.json'))
+          assert r['stages']['S3_warmup']['status'] == 'FAILED_NONFINITE' and r['stages']['S3_warmup']['failed_step'] == 2
+          f = r['failure_S3_warmup']
+          for k in ('A_forward_same_batch', 'B_train_step_primal', 'C_forward_probe', 'D_params_nonfinite', 'E_ce_grad_nonfinite'):
+              assert k in f and 'error' not in f[k], (k, f.get(k))
+          assert f['D_params_nonfinite']['total'] == 0 and len(f['A_forward_same_batch']['per_sequence_ce']) == 2
+          print(json.dumps(f['summary'])[:1500])
+          ok = json.load(open('.qa_noremat/report.json'))
+          assert ok['status'] == 'COMPLETED' and 'failure_S3_warmup' not in ok
+          PY
       - name: Driver CLI sanity
         run: python colab_run.py --help > /dev/null
       - name: Package arms file is valid (names, K3_* env only, timeouts within 8 h)
         run: |
           python - <<'PY'
           import json, re
-          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json'):
+          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json'):
               spec = json.load(open(path))
               assert all(re.fullmatch(r'[A-Za-z0-9_-]+', a['name']) for a in spec['arms'])
               assert all(k.startswith('K3_') for a in spec['arms'] for k in a['env'])

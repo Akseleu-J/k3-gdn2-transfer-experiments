@@ -34,6 +34,7 @@ import ml_dtypes, requests
 import importlib.metadata
 
 RUN = os.environ.get('K3_STAGED_RUN', 'smoke')
+NAN_AT = int(os.environ.get('K3_TEST_NAN_AT', 0)) if RUN == 'smoke' else 0   # test hook, smoke only: poison S3 step N
 S1_STEPS = int(os.environ.get('K3_S1_STEPS', 8 if RUN == 'smoke' else 300))
 S3_STEPS = int(os.environ.get('K3_S3_STEPS', 8 if RUN == 'smoke' else 600))
 S4_STEPS = int(os.environ.get('K3_S4_STEPS', 0))
@@ -54,6 +55,8 @@ ARM_DEADLINE_SEC = float(os.environ.get('K3_ARM_DEADLINE_SEC', 0))    # whole-pr
 HBM_DIRTY_FRAC = float(os.environ.get('K3_HBM_DIRTY_FRAC', 0.10))
 PROC_T0 = time.monotonic()
 assert COPY_SOURCE in ('base', 'teacher'), COPY_SOURCE
+REMAT = os.environ.get('K3_REMAT', '1') == '1'            # block rematerialization (diagnostic switch, INC-005)
+STEP_DIAG = os.environ.get('K3_STEP_DIAG', '0') == '1'    # also return the train step's own primal diagnostics
 ARTIFACTS = os.environ.get('K3_ARTIFACTS', 'artifacts')
 os.makedirs(ARTIFACTS, exist_ok=True)
 REPORT = {'run': RUN, 'revision': '2-audit-2026-11-19', 'status': 'RUNNING', 'results': [],
@@ -310,7 +313,7 @@ class StudentLM(nn.Module):
         B, L = ids.shape
         embed = nn.Embed(self.cfg.vocab, self.cfg.d_model, name="embed", **BF)
         x = embed(ids); cos, sin = RoPE(self.cfg.qk_rope_head_dim, self.cfg.rope_theta)(L)
-        hist = jnp.zeros((0, B, L, self.cfg.d_model), dtype=x.dtype); RB = nn.remat(DARBlock); mrs = []; frs = []; dgs = []
+        hist = jnp.zeros((0, B, L, self.cfg.d_model), dtype=x.dtype); RB = nn.remat(DARBlock) if REMAT else DARBlock; mrs = []; frs = []; dgs = []
         for bi in range(self.cfg.num_blocks):
             x, hist, mr, fr, dg = RB(cfg=self.cfg, block_idx=bi, layer_idx_start=bi * self.cfg.layers_per_block, name=f"block_{bi}")(x, hist, cos, sin)
             mrs.append(mr); frs.append(fr); dgs.append(dg)
@@ -412,7 +415,83 @@ def flops_report(model_cfg, abstract):
     return forward_flops(shapes, SEQ, model_cfg.n_heads, model_cfg.d_head, model_cfg.qk_rope_head_dim)
 
 
-def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, collect_gram, extra=None, eval_fn=None):
+def _num(x):
+    x = float(x)
+    return x if math.isfinite(x) else str(x)
+
+
+def diag_rows(d):
+    """[blocks, sublayers, fields] diagnostics as readable rows."""
+    return [dict(block=b, sub=('ffn' if r == d.shape[1] - 1 else f'layer_{b * (d.shape[1] - 1) + r}'),
+                 **{f: _num(d[b, r, i]) for i, f in enumerate(DIAG_FIELDS)})
+            for b in range(d.shape[0]) for r in range(d.shape[1])]
+
+
+def diag_first_bad(d):
+    """First non-finite value (or non-zero non-finite counter) in execution order."""
+    for b in range(d.shape[0]):
+        for r in range(d.shape[1]):
+            for i, f in enumerate(DIAG_FIELDS):
+                v = d[b, r, i]
+                if not np.isfinite(v) or (f.startswith('nonfinite') and v > 0):
+                    return dict(block=b, row=r, field=f, value=str(v))
+    return None
+
+
+def nonfinite_by_block(tree):
+    """Non-finite element counts grouped by top-level module, plus the offending leaves."""
+    flat = flatten_dict(tree, sep='/')
+    counts = jax.device_get(jax.jit(lambda t: {k: jnp.sum(~jnp.isfinite(v)) for k, v in t.items()})(flat))
+    groups = {}
+    for k, v in counts.items():
+        groups[k.split('/')[0]] = groups.get(k.split('/')[0], 0) + int(v)
+    bad = sorted(((int(v), k) for k, v in counts.items() if int(v) > 0), reverse=True)
+    return dict(by_block=groups, total=int(sum(groups.values())), leaves_with_nonfinite=len(bad), worst=[[k, v] for v, k in bad[:8]])
+
+
+def diagnose_failure(model, tr, fr, batch, probe, primal):
+    """Localize a rejected step with separate programs, on the unchanged pre-step parameters:
+    A forward-only on the same batch; B the train step's own primal values (K3_STEP_DIAG=1);
+    C forward-only on the probe batch; D non-finite parameters; E CE-only gradient on the same batch."""
+    def ce_per_sequence(a, b, x):
+        logits, reps = model.apply({'params': merge(a, b)}, x[:, :-1], collect_blocks=True)
+        return optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), x[:, 1:]).mean(axis=1), reps
+    @jax.jit
+    def forward(a, b, x):
+        ce, reps = ce_per_sequence(a, b, x)
+        return reps['diag'], reps['final_absmax'], ce
+    out = {'batch_sha256': hashlib.sha256(np.asarray(jax.device_get(batch)).astype('<i4').tobytes()).hexdigest()}
+
+    def part(name, fn):
+        try:
+            out[name] = fn()
+        except Exception as exc:
+            out[name] = {'error': f'{type(exc).__name__}: {exc}'[:600]}
+
+    def run_forward(x):
+        diag, final, ce = (np.asarray(v) for v in jax.device_get(forward(tr, fr, x)))
+        return dict(first_nonfinite=diag_first_bad(diag), final_absmax=_num(final), per_sequence_ce=[_num(c) for c in ce], rows=diag_rows(diag))
+
+    part('A_forward_same_batch', lambda: run_forward(batch))
+    if primal is not None:
+        def from_primal():
+            diag, final = (np.asarray(v) for v in jax.device_get(primal))
+            return dict(first_nonfinite=diag_first_bad(diag), final_absmax=_num(final), rows=diag_rows(diag))
+        part('B_train_step_primal', from_primal)
+    if probe is not None:
+        part('C_forward_probe', lambda: run_forward(probe))
+    part('D_params_nonfinite', lambda: nonfinite_by_block(merge(tr, fr)))
+    part('E_ce_grad_nonfinite', lambda: nonfinite_by_block(
+        jax.jit(jax.grad(lambda a, b, x: ce_per_sequence(a, b, x)[0].mean()))(tr, fr, batch)))
+    pick = lambda name, key: out.get(name, {}).get(key, out.get(name, {}).get('error', 'not run'))
+    out['summary'] = dict(A_first=pick('A_forward_same_batch', 'first_nonfinite'), B_first=pick('B_train_step_primal', 'first_nonfinite'),
+                          C_first=pick('C_forward_probe', 'first_nonfinite'), A_sequence_ce=pick('A_forward_same_batch', 'per_sequence_ce'),
+                          D_params_total=pick('D_params_nonfinite', 'total'), E_grad_by_block=pick('E_ce_grad_nonfinite', 'by_block'),
+                          remat=REMAT, step_diag=STEP_DIAG)
+    return out
+
+
+def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, collect_gram, extra=None, eval_fn=None, probe=None):
     """Shared training loop; returns (tr, final_op, report_dict). Optional periodic
     held-out CE (eval_fn, every EVAL_EVERY steps) and a graceful wall-clock budget."""
     rep = {'steps_planned': steps}; t0 = time.monotonic(); last = {}; stopped = False
@@ -425,21 +504,24 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
                 full = merge(params, b)
                 logits, reps = model.apply({'params': full}, batch[:, :-1], collect_blocks=True)
                 ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), batch[:, 1:]).mean()
+                if NAN_AT and stage_tag == 3:
+                    ce = ce + jnp.where(step == NAN_AT, jnp.nan, 0.0)
+                primal = (reps['diag'], reps['final_absmax']) if STEP_DIAG else None
                 if not collect_gram:
-                    return ce, (ce, None)
+                    return ce, (ce, None, primal)
                 pen, gram = cka_penalty(reps['mixer'], LAMBDA_ORTH, PAIRS, CKA_TOKENS, stage_tag * 10 ** 6 + step)
                 pen_f, gram_f = cka_penalty(reps['ffn'], LAMBDA_ORTH, PAIRS, CKA_TOKENS, stage_tag * 10 ** 6 + step)
-                return ce + pen + pen_f, (ce, (gram, gram_f))
-            (loss, (ce, gram)), grads = jax.value_and_grad(loss_of, has_aux=True)(a)
+                return ce + pen + pen_f, (ce, (gram, gram_f), primal)
+            (loss, (ce, gram, primal)), grads = jax.value_and_grad(loss_of, has_aux=True)(a)
             gn = optax.global_norm(grads); ok = jnp.isfinite(loss) & jnp.isfinite(gn)
             updates, nop = tx.update(grads, op, a)
             na = optax.apply_updates(a, updates)                      # audit C3: apply, not raw deltas
             ntr = jax.tree.map(lambda new, old: jnp.where(ok, new, old), na, a)
             na = jax.tree.map(lambda new, old: jnp.where(ok, new, old), nop, op)
-            return ntr, na, loss, ce, gram, gn, ok
+            return ntr, na, loss, ce, gram, gn, ok, primal
         for step in range(1, steps + 1):
             batch = jax.device_put(sample(ids, data_key(stage_tag, step), BATCH, SEQ), batch_sharding)   # audit M1
-            tr, op, lv, ce, gram, gn, ok = train_step(tr, op, fr, batch, step)
+            tr, op, lv, ce, gram, gn, ok, primal = train_step(tr, op, fr, batch, step)
             row = {'step': step, 'loss': float(lv), 'ce': float(ce), 'grad_norm': float(gn), 'accepted': bool(ok)}
             if gram is not None:
                 for name, g in (('mixer', gram[0]), ('ffn', gram[1])):
@@ -456,7 +538,13 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
             if step % 10 == 0 or step == steps or 'ce_val' in row or not row['accepted']: save_rpt()
             print(f'[{tag}]', {k: (round(v, 6) if isinstance(v, float) else v) for k, v in slim.items()}, flush=True)
             if not row['accepted']:
-                rep['status'] = 'FAILED_NONFINITE'; REPORT['stages'][report_key] = rep; save_rpt()
+                rep['status'] = 'FAILED_NONFINITE'; rep['failed_step'] = step; REPORT['stages'][report_key] = rep; save_rpt()
+                try:                       # the rejected update left tr unchanged: these are the pre-step parameters
+                    found = diagnose_failure(model, tr, fr, batch, probe, primal)
+                except Exception as exc:
+                    found = {'diagnostic_error': f'{type(exc).__name__}: {exc}'[:600]}
+                REPORT[f'failure_{report_key}'] = found; save_rpt()
+                print('[failure diag]', json.dumps(found.get('summary', found), default=str)[:3000], flush=True)
                 raise FloatingPointError(f'{tag}: nonfinite training step; update skipped')
             last = row
             over_stage = STAGE_MAX_SEC and time.monotonic() - t0 > STAGE_MAX_SEC
@@ -498,29 +586,15 @@ def save_trainable(tag, tr):
 
 def s2_diag_report(db, dg, copy_blocks, base_logits, grown_logits, grown_logits_fp32, final_absmax):
     """Readable S2 localization: rows = sublayers (layers + 'ffn') per block."""
-    def rows(d):
-        out = []
-        for b in range(d.shape[0]):
-            for r in range(d.shape[1]):
-                out.append(dict(block=b, sub=('ffn' if r == d.shape[1] - 1 else f'layer_{b * (d.shape[1] - 1) + r}'),
-                                **{f: (float(d[b, r, i]) if np.isfinite(d[b, r, i]) else str(d[b, r, i])) for i, f in enumerate(DIAG_FIELDS)}))
-        return out
-    def first_bad(d):
-        for b in range(d.shape[0]):
-            for r in range(d.shape[1]):
-                for i, f in enumerate(DIAG_FIELDS):
-                    v = d[b, r, i]
-                    if not np.isfinite(v) or (f.startswith('nonfinite') and v > 0):
-                        return dict(block=b, row=r, field=f, value=str(v))
-        return None
     nf = lambda a: int(np.sum(~np.isfinite(a)))
-    summary = dict(base_first_nonfinite=first_bad(db), grown_first_nonfinite=first_bad(dg),
+    summary = dict(base_first_nonfinite=diag_first_bad(db), grown_first_nonfinite=diag_first_bad(dg),
+                   fp32_note='fp32 parameters only: Flax layers with dtype=bf16 still compute in bf16',
                    nonfinite_logits=dict(base=nf(base_logits), grown_bf16=nf(grown_logits), grown_fp32=nf(grown_logits_fp32)),
                    fp32_grown_vs_base_maxdiff=float(np.nanmax(np.abs(grown_logits_fp32 - base_logits))) if nf(grown_logits_fp32) == 0 else None,
                    final_absmax=dict(base=final_absmax[0], grown=final_absmax[1]),
                    max_inner_by_block_grown=[float(np.nanmax(dg[b, :, DIAG_FIELDS.index('inner')])) if np.isfinite(dg[b, :, DIAG_FIELDS.index('inner')]).all() else 'nonfinite' for b in range(dg.shape[0])],
                    copies=list(copy_blocks))
-    return dict(summary=summary, fields=list(DIAG_FIELDS), base=rows(db), grown=rows(dg))
+    return dict(summary=summary, fields=list(DIAG_FIELDS), base=diag_rows(db), grown=diag_rows(dg))
 
 
 def transplant_params(h1, gflat, plan, n_base, layers_per_block, copy_ffn):
@@ -992,7 +1066,7 @@ def run_pipeline():
     gc.collect()
     tx3 = make_tx(tr3); op3 = tx3.init(tr3)
     tr3, op3, rep3 = run_stage('S3', grown_model, tr3, fr3, tx3, op3, S3_STEPS, train_ids, 'S3_warmup', 3, collect_gram=True,
-                               eval_fn=lambda t: eval_ce(grown_model, t, fr3, val_ids))
+                               eval_fn=lambda t: eval_ce(grown_model, t, fr3, val_ids), probe=probe)
     if S3_STEPS: save_trainable('S3_warmup', tr3)
     zg = flatten_dict(jax.device_get(merge(tr3, fr3)), sep='/')
     zero_norms = {k: float(np.linalg.norm(np.asarray(v))) for k, v in zg.items()
@@ -1002,7 +1076,7 @@ def run_pipeline():
 
     # ----------------------------- S4: optional full training -----------------------------
     if S4_STEPS:
-        tr4, op4, rep4 = run_stage('S4', grown_model, tr3, fr3, tx3, op3, S4_STEPS, train_ids, 'S4_full', 4, collect_gram=True)
+        tr4, op4, rep4 = run_stage('S4', grown_model, tr3, fr3, tx3, op3, S4_STEPS, train_ids, 'S4_full', 4, collect_gram=True, probe=probe)
         save_trainable('S4_full', tr4)
     else:
         REPORT['stages']['S4_full'] = {'status': 'SKIPPED', 'steps_planned': 0,
