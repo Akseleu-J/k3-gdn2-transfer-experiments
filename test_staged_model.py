@@ -175,4 +175,13 @@ healthy = st.diagnose_failure(grown_model, params_grown, {}, jnp.concatenate([ba
 check('diagnose_failure_healthy_model_reports_nothing', healthy['summary']['A_first'] is None and healthy['summary']['C_first'] is None
       and healthy['summary']['D_params_total'] == 0 and not any('error' in v for v in healthy.values() if isinstance(v, dict)), str(healthy['summary'])[:300])
 
+# (x) E016 barriers: same function with every barrier on, and none inserted by default
+plain = np.asarray(grown_model.apply({'params': params_grown}, probe_ids).astype(jnp.float32))
+st.BARRIER = {f'{s}@*' for s in st.BARRIER_SITES}
+barred = np.asarray(grown_model.apply({'params': params_grown}, probe_ids).astype(jnp.float32))
+st.BARRIER = set()
+check('barriers_keep_function', float(np.abs(plain - barred).max()) < 1e-3, f'{float(np.abs(plain - barred).max()):.2e}')
+names = [v['name'] for v in st.probe_variants()]
+check('probe_variants_unique_and_reference_first', len(names) == len(set(names)) == 18 and names[:2] == ['orig', 'orig_repeat'], str(len(names)))
+
 print(f'ALL {len(results)} STAGED-MODEL CHECKS PASS')

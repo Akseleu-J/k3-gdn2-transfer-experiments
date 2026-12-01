@@ -57,6 +57,9 @@ PROC_T0 = time.monotonic()
 assert COPY_SOURCE in ('base', 'teacher'), COPY_SOURCE
 REMAT = os.environ.get('K3_REMAT', '1') == '1'            # block rematerialization (diagnostic switch, INC-005)
 STEP_DIAG = os.environ.get('K3_STEP_DIAG', '0') == '1'    # also return the train step's own primal diagnostics
+PROBE_MATRIX = os.environ.get('K3_PROBE_MATRIX', '0') == '1'   # E016: compile program variants on the first S3 batch, no S3 training
+BARRIER_SITES = ('dar', 'norm', 'mixer', 'ffn', 'block')
+BARRIER = set()                                           # entries 'site@block' ('*' = every block); empty inserts nothing
 ARTIFACTS = os.environ.get('K3_ARTIFACTS', 'artifacts')
 os.makedirs(ARTIFACTS, exist_ok=True)
 REPORT = {'run': RUN, 'revision': '2-audit-2026-11-19', 'status': 'RUNNING', 'results': [],
@@ -269,6 +272,13 @@ class FFNSublayer(nn.Module):
         return nn.Dense(self.cfg.d_model, use_bias=False, name="down_proj", **BF)(rep), rep
 
 
+def _bar(value, site, block):
+    """Optional XLA optimization barrier: the value is unchanged, only the compiler may not fuse across it."""
+    if f'{site}@{block}' in BARRIER or f'{site}@*' in BARRIER:
+        return jax.lax.optimization_barrier(value)
+    return value
+
+
 class DARLayer(nn.Module):
     """Baseline math (experiment.py): DAR is added inside the layer; returns
     (x, mixer delta, pre-projection mixer rep)."""
@@ -277,12 +287,14 @@ class DARLayer(nn.Module):
     def __call__(self, x, local_deltas, history, cos, sin):
         src = [history[j] for j in range(history.shape[0])] + list(local_deltas)
         dar = DeltaAttentionResidual(self.cfg.d_model, self.cfg.dar_latent, name="dar")(x, src)
-        x1 = x + dar
-        nx = nn.RMSNorm(epsilon=1e-6, param_dtype=jnp.bfloat16, name="pre_sublayer_norm")(x1)
+        b = self.layer_idx // self.cfg.layers_per_block
+        x1 = _bar(x + dar, 'dar', b)
+        nx = _bar(nn.RMSNorm(epsilon=1e-6, param_dtype=jnp.bfloat16, name="pre_sublayer_norm")(x1), 'norm', b)
         if self.layer_idx in self.cfg.mla_positions:
             d, mrep, inner = MLAMixer(cfg=self.cfg, name="mixer")(nx, cos, sin)
         else:
             d, mrep, inner = GDN2Mixer(cfg=self.cfg, name="mixer")(nx)
+        d, mrep = _bar((d, mrep), 'mixer', b)
         diag = _diag_row(x, dar, nx, mrep, d, inner)
         return x1, d, mrep, diag
 
@@ -299,9 +311,9 @@ class DARBlock(nn.Module):
             x = x + d
         nh = jnp.concatenate([history, sum(ld)[None]], 0)
         nx = nn.RMSNorm(epsilon=1e-6, param_dtype=jnp.bfloat16, name="pre_ffn_norm")(x)
-        f, frep = FFNSublayer(cfg=self.cfg, name="ffn")(nx)
+        f, frep = _bar(FFNSublayer(cfg=self.cfg, name="ffn")(nx), 'ffn', self.block_idx)
         diags.append(_diag_row(x, jnp.zeros((), jnp.float32), nx, frep, f, jnp.zeros((), jnp.float32)))
-        x = x + f
+        x = _bar(x + f, 'block', self.block_idx)
         mixer_rep = jnp.sum(jnp.stack(mreps, 0), 0)      # F_b^{mix} = sum of layer contributions
         return x, nh, mixer_rep, frep, jnp.stack(diags, 0)
 
@@ -491,6 +503,88 @@ def diagnose_failure(model, tr, fr, batch, probe, primal):
     return out
 
 
+def make_train_step(model, tx, collect_gram, stage_tag, step_diag):
+    @jax.jit
+    def train_step(a, op, b, batch, step):
+        def loss_of(params):
+            full = merge(params, b)
+            logits, reps = model.apply({'params': full}, batch[:, :-1], collect_blocks=True)
+            ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), batch[:, 1:]).mean()
+            if NAN_AT and stage_tag == 3:
+                ce = ce + jnp.where(step == NAN_AT, jnp.nan, 0.0)
+            primal = (reps['diag'], reps['final_absmax']) if step_diag else None
+            if not collect_gram:
+                return ce, (ce, None, primal)
+            pen, gram = cka_penalty(reps['mixer'], LAMBDA_ORTH, PAIRS, CKA_TOKENS, stage_tag * 10 ** 6 + step)
+            pen_f, gram_f = cka_penalty(reps['ffn'], LAMBDA_ORTH, PAIRS, CKA_TOKENS, stage_tag * 10 ** 6 + step)
+            return ce + pen + pen_f, (ce, (gram, gram_f), primal)
+        (loss, (ce, gram, primal)), grads = jax.value_and_grad(loss_of, has_aux=True)(a)
+        gn = optax.global_norm(grads); ok = jnp.isfinite(loss) & jnp.isfinite(gn)
+        updates, nop = tx.update(grads, op, a)
+        na = optax.apply_updates(a, updates)                      # audit C3: apply, not raw deltas
+        ntr = jax.tree.map(lambda new, old: jnp.where(ok, new, old), na, a)
+        na = jax.tree.map(lambda new, old: jnp.where(ok, new, old), nop, op)
+        return ntr, na, loss, ce, gram, gn, ok, primal
+    return train_step
+
+
+def probe_variants():
+    every = [f'{s}@*' for s in BARRIER_SITES]
+    train = lambda name, **kw: dict(name=name, kind='train', **kw)
+    return ([train('orig'), train('orig_repeat'), dict(name='forward_ce', kind='forward', cka=False),
+             dict(name='forward_ce_cka', kind='forward', cka=True), train('grad_ce_only', cka=False), train('barrier_all', barrier=every)]
+            + [train(f'barrier_block{b}', barrier=[f'{s}@{b}' for s in BARRIER_SITES]) for b in range(4)]
+            + [train(f'barrier_b3_{s}', barrier=[f'{s}@3']) for s in BARRIER_SITES]
+            + [train('barrier_b2_block', barrier=['block@2']), train('step_diag', step_diag=True), train('no_remat', remat=False)])
+
+
+def run_probe_matrix(model, tr, fr, tx, op, batch):
+    """E016: each variant is compiled and run once on identical parameters and batch; nothing is updated."""
+    global BARRIER, REMAT
+    remat_default = REMAT
+
+    def gram_report(gram):
+        if gram is None:
+            return None
+        return {name: [i for i in range(len(g)) if not np.isfinite(np.asarray(g)[i, i])] for name, g in zip(('mixer', 'ffn'), gram)}
+
+    def run_one(v):                       # arrays stay local, so their buffers are released on return
+        if v['kind'] == 'train':
+            fn = make_train_step(model, tx, v.get('cka', True), 3, v.get('step_diag', False))
+            _, _, loss, ce, gram, gn, ok, _ = fn(tr, op, fr, batch, 1)
+            return dict(loss=_num(loss), ce=_num(ce), grad_norm=_num(gn), finite=bool(ok), nonfinite_cka_blocks=gram_report(gram))
+
+        @jax.jit
+        def fwd(a, b, x):
+            logits, reps = model.apply({'params': merge(a, b)}, x[:, :-1], collect_blocks=True)
+            ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), x[:, 1:]).mean()
+            if not v.get('cka', False):
+                return ce, ce, None
+            pen, gram = cka_penalty(reps['mixer'], LAMBDA_ORTH, PAIRS, CKA_TOKENS, 3 * 10 ** 6 + 1)
+            pen_f, gram_f = cka_penalty(reps['ffn'], LAMBDA_ORTH, PAIRS, CKA_TOKENS, 3 * 10 ** 6 + 1)
+            return ce + pen + pen_f, ce, (gram, gram_f)
+        loss, ce, gram = fwd(tr, fr, batch)
+        return dict(loss=_num(loss), ce=_num(ce), finite=bool(np.isfinite(float(loss))), nonfinite_cka_blocks=gram_report(gram))
+
+    rows = []
+    for v in probe_variants():
+        row = dict(name=v['name'], kind=v['kind'], barrier=v.get('barrier', []), cka=v.get('cka', True), remat=v.get('remat', remat_default))
+        t0 = time.monotonic()
+        jax.clear_caches(); gc.collect()
+        try:
+            BARRIER = set(v.get('barrier', [])); REMAT = v.get('remat', remat_default)
+            row.update(run_one(v))
+        except Exception as exc:
+            row['error'] = f'{type(exc).__name__}: {exc}'[:400]
+        finally:
+            BARRIER = set(); REMAT = remat_default
+        row['seconds'] = round(time.monotonic() - t0, 1)
+        rows.append(row); REPORT['probe_matrix'] = rows; save_rpt()
+        print('[probe]', json.dumps({k: row[k] for k in row if k != 'barrier'}), flush=True)
+    jax.clear_caches(); gc.collect()
+    return rows
+
+
 def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, collect_gram, extra=None, eval_fn=None, probe=None):
     """Shared training loop; returns (tr, final_op, report_dict). Optional periodic
     held-out CE (eval_fn, every EVAL_EVERY steps) and a graceful wall-clock budget."""
@@ -498,27 +592,7 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
     mpath = Path(ARTIFACTS, f'{report_key}_metrics.jsonl')
     if extra: rep.update(extra)
     if steps:
-        @jax.jit
-        def train_step(a, op, b, batch, step):
-            def loss_of(params):
-                full = merge(params, b)
-                logits, reps = model.apply({'params': full}, batch[:, :-1], collect_blocks=True)
-                ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), batch[:, 1:]).mean()
-                if NAN_AT and stage_tag == 3:
-                    ce = ce + jnp.where(step == NAN_AT, jnp.nan, 0.0)
-                primal = (reps['diag'], reps['final_absmax']) if STEP_DIAG else None
-                if not collect_gram:
-                    return ce, (ce, None, primal)
-                pen, gram = cka_penalty(reps['mixer'], LAMBDA_ORTH, PAIRS, CKA_TOKENS, stage_tag * 10 ** 6 + step)
-                pen_f, gram_f = cka_penalty(reps['ffn'], LAMBDA_ORTH, PAIRS, CKA_TOKENS, stage_tag * 10 ** 6 + step)
-                return ce + pen + pen_f, (ce, (gram, gram_f), primal)
-            (loss, (ce, gram, primal)), grads = jax.value_and_grad(loss_of, has_aux=True)(a)
-            gn = optax.global_norm(grads); ok = jnp.isfinite(loss) & jnp.isfinite(gn)
-            updates, nop = tx.update(grads, op, a)
-            na = optax.apply_updates(a, updates)                      # audit C3: apply, not raw deltas
-            ntr = jax.tree.map(lambda new, old: jnp.where(ok, new, old), na, a)
-            na = jax.tree.map(lambda new, old: jnp.where(ok, new, old), nop, op)
-            return ntr, na, loss, ce, gram, gn, ok, primal
+        train_step = make_train_step(model, tx, collect_gram, stage_tag, STEP_DIAG)
         for step in range(1, steps + 1):
             batch = jax.device_put(sample(ids, data_key(stage_tag, step), BATCH, SEQ), batch_sharding)   # audit M1
             tr, op, lv, ce, gram, gn, ok, primal = train_step(tr, op, fr, batch, step)
@@ -1065,6 +1139,13 @@ def run_pipeline():
     del params_grown, pg, new_flat
     gc.collect()
     tx3 = make_tx(tr3); op3 = tx3.init(tr3)
+    if PROBE_MATRIX:
+        first = jax.device_put(sample(train_ids, data_key(3, 1), BATCH, SEQ), batch_sharding)
+        REPORT['probe_batch_sha256'] = hashlib.sha256(np.asarray(jax.device_get(first)).astype('<i4').tobytes()).hexdigest()
+        run_probe_matrix(grown_model, tr3, fr3, tx3, op3, first)
+        REPORT['stages']['S3_warmup'] = {'status': 'SKIPPED_PROBE_MATRIX'}; REPORT['stages']['S4_full'] = {'status': 'SKIPPED_PROBE_MATRIX'}
+        REPORT['status'] = 'COMPLETED'; save_rpt()
+        return
     tr3, op3, rep3 = run_stage('S3', grown_model, tr3, fr3, tx3, op3, S3_STEPS, train_ids, 'S3_warmup', 3, collect_gram=True,
                                eval_fn=lambda t: eval_ce(grown_model, t, fr3, val_ids), probe=probe)
     if S3_STEPS: save_trainable('S3_warmup', tr3)

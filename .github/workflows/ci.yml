@@ -97,13 +97,34 @@ jobs:
           ok = json.load(open('.qa_noremat/report.json'))
           assert ok['status'] == 'COMPLETED' and 'failure_S3_warmup' not in ok
           PY
+      - name: Probe matrix (every compiled variant runs on one grown state)
+        env:
+          K3_STAGED_RUN: smoke
+          K3_S1_STEPS: 2
+          K3_SEQ: 16
+          K3_BATCH: 2
+          K3_PROBE_MATRIX: '1'
+          K3_ARTIFACTS: .qa_matrix
+        run: |
+          python staged_transfer.py
+          python - <<'PY'
+          import json
+          r = json.load(open('.qa_matrix/report.json'))
+          rows = r['probe_matrix']
+          assert r['status'] == 'COMPLETED' and r['stages']['S3_warmup']['status'] == 'SKIPPED_PROBE_MATRIX' and len(rows) == 18
+          bad = [x for x in rows if 'error' in x or not x['finite']]
+          assert not bad, bad
+          ref = rows[0]['ce']
+          assert all(abs(x['ce'] - ref) < 5e-3 for x in rows), [(x['name'], x['ce']) for x in rows]
+          print([(x['name'], round(x['ce'], 4), x['seconds']) for x in rows])
+          PY
       - name: Driver CLI sanity
         run: python colab_run.py --help > /dev/null
       - name: Package arms file is valid (names, K3_* env only, timeouts within 8 h)
         run: |
           python - <<'PY'
           import json, re
-          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json'):
+          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json', 'arms/2026-12-01_e016_ops.json'):
               spec = json.load(open(path))
               assert all(re.fullmatch(r'[A-Za-z0-9_-]+', a['name']) for a in spec['arms'])
               assert all(k.startswith('K3_') for a in spec['arms'] for k in a['env'])

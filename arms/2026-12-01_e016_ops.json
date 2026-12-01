@@ -1,0 +1,71 @@
+{
+  "package": "E016: which operation of the compiled S3 step produces NaN (INC-005), plus one full method run with the workaround; TPU v5e-8",
+  "total_budget_sec": 6000,
+  "memory_guard": {
+    "sample_sec": 15,
+    "host_used_reset_pct": 40,
+    "host_used_kill_pct": 95,
+    "kill_samples": 3,
+    "disk_used_reset_pct": 85,
+    "hbm_dirty_frac": 0.1,
+    "max_resets": 3,
+    "settle_sec": 15
+  },
+  "preregistration": {
+    "reproduction_check": "op_matrix: probe batch SHA-256 starts 523c294dae1bce68 (E015) and variants orig and orig_repeat are non-finite; otherwise the matrix is not interpreted",
+    "readings": {
+      "forward_ce or forward_ce_cka non-finite": "the failure is not specific to the gradient program",
+      "grad_ce_only finite, orig non-finite": "computing the CKA penalty inside the gradient program is involved",
+      "barrier_block<b> finite for exactly some b": "the fragile fusion lies in those blocks",
+      "barrier_b3_<site> finite for some sites": "the neighbourhood of those sites; a barrier changes fusion, so this names a region, not a proven single operation",
+      "every perturbed variant finite": "not localizable by barriers: report compile fragility",
+      "a variant fails with out-of-memory": "recorded as no information"
+    },
+    "method_arm": "method_workaround_s0 uses a different step program (K3_STEP_DIAG=1) from the E013 baselines and trains a different parameter set: numbers only, no comparison claim",
+    "claim_rule": "diagnostic only; no method or quality claim"
+  },
+  "arms": [
+    {
+      "name": "op_matrix",
+      "timeout_sec": 2700,
+      "note": "one grown state, one batch, 18 compiled variants, no S3 training",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_EVAL_EVERY": 150,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 64,
+        "K3_SEED": 0,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 300,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_PROBE_MATRIX": 1,
+        "K3_S3_STEPS": 0
+      }
+    },
+    {
+      "name": "method_workaround_s0",
+      "timeout_sec": 2700,
+      "note": "staged method end to end with the step program that passed in E015",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_EVAL_EVERY": 150,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 64,
+        "K3_SEED": 0,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 300,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_STEP_DIAG": 1,
+        "K3_S3_STEPS": 900
+      }
+    }
+  ]
+}
