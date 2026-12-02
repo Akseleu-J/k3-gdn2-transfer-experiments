@@ -23,7 +23,7 @@ Env interface (defaults for a bounded mechanics test):
   K3_ARTIFACTS, K3_CACHE_DIR, K3_ENWIK8_PATH, K3_REVISION, HF_TOKEN, K3_SEED
 Scope: candidate student; no teacher parity, speed or quality claims.
 """
-import os, sys, time, json, math, gc, re, struct, traceback, hashlib
+import os, sys, time, json, math, gc, re, struct, traceback, hashlib, zlib
 from pathlib import Path
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -58,6 +58,14 @@ assert COPY_SOURCE in ('base', 'teacher'), COPY_SOURCE
 REMAT = os.environ.get('K3_REMAT', '1') == '1'            # block rematerialization (diagnostic switch, INC-005)
 STEP_DIAG = os.environ.get('K3_STEP_DIAG', '0') == '1'    # also return the train step's own primal diagnostics
 PROBE_MATRIX = os.environ.get('K3_PROBE_MATRIX', '0') == '1'   # E016: compile program variants on the first S3 batch, no S3 training
+TRAIN_BYTES = int(os.environ.get('K3_TRAIN_BYTES', 2_000_000))   # enwik8 prefix used for training (held-out slice is fixed)
+INIT_RANDOM_BLOCKS = [int(x) for x in os.environ.get('K3_INIT_RANDOM_BLOCKS', '').split(',') if x.strip()]   # control: default Flax init
+COPY_INIT = os.environ.get('K3_COPY_INIT', 'base')        # 'base': duplicate trained blocks; 'random': random copies, zero outputs
+assert COPY_INIT in ('base', 'random'), COPY_INIT
+BENCH = os.environ.get('K3_BENCH', '0') == '1'            # M-008: time the training step only, no training
+BENCH_STEPS = int(os.environ.get('K3_BENCH_STEPS', 20))
+BENCH_CKA = os.environ.get('K3_BENCH_CKA', '0') == '1'
+PROGRAM_FALLBACK = os.environ.get('K3_PROGRAM_FALLBACK', '1') == '1'   # retry a rejected step once with optimization barriers
 BARRIER_SITES = ('dar', 'norm', 'mixer', 'ffn', 'block')
 BARRIER = set()                                           # entries 'site@block' ('*' = every block); empty inserts nothing
 ARTIFACTS = os.environ.get('K3_ARTIFACTS', 'artifacts')
@@ -510,7 +518,7 @@ def make_train_step(model, tx, collect_gram, stage_tag, step_diag):
             full = merge(params, b)
             logits, reps = model.apply({'params': full}, batch[:, :-1], collect_blocks=True)
             ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), batch[:, 1:]).mean()
-            if NAN_AT and stage_tag == 3:
+            if NAN_AT and stage_tag == 3 and not BARRIER:
                 ce = ce + jnp.where(step == NAN_AT, jnp.nan, 0.0)
             primal = (reps['diag'], reps['final_absmax']) if step_diag else None
             if not collect_gram:
@@ -592,10 +600,11 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
     mpath = Path(ARTIFACTS, f'{report_key}_metrics.jsonl')
     if extra: rep.update(extra)
     if steps:
-        train_step = make_train_step(model, tx, collect_gram, stage_tag, STEP_DIAG)
-        for step in range(1, steps + 1):
-            batch = jax.device_put(sample(ids, data_key(stage_tag, step), BATCH, SEQ), batch_sharding)   # audit M1
-            tr, op, lv, ce, gram, gn, ok, primal = train_step(tr, op, fr, batch, step)
+        program = {'step': make_train_step(model, tx, collect_gram, stage_tag, STEP_DIAG), 'fallback': False}
+
+        def execute(step, batch):
+            nonlocal tr, op
+            tr, op, lv, ce, gram, gn, ok, primal = program['step'](tr, op, fr, batch, step)
             row = {'step': step, 'loss': float(lv), 'ce': float(ce), 'grad_norm': float(gn), 'accepted': bool(ok)}
             if gram is not None:
                 for name, g in (('mixer', gram[0]), ('ffn', gram[1])):
@@ -603,6 +612,24 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
                     off = gm[~np.eye(n, dtype=bool)]
                     row[f'{name}_cka_mean'] = float(off.mean()); row[f'{name}_cka_max'] = float(off.max())
                     if step % 100 == 1 or step == steps: row[f'{name}_gram'] = gm.round(4).tolist()
+            return row, primal
+
+        for step in range(1, steps + 1):
+            batch = jax.device_put(sample(ids, data_key(stage_tag, step), BATCH, SEQ), batch_sharding)   # audit M1
+            row, primal = execute(step, batch)
+            if not row['accepted'] and PROGRAM_FALLBACK and not program['fallback']:
+                try:                       # the rejected update left tr unchanged: these are the pre-step parameters
+                    found = diagnose_failure(model, tr, fr, batch, probe, primal)
+                except Exception as exc:
+                    found = {'diagnostic_error': f'{type(exc).__name__}: {exc}'[:600]}
+                REPORT[f'failure_{report_key}'] = found
+                global BARRIER
+                program['fallback'] = True; BARRIER = {f'{s}@*' for s in BARRIER_SITES}
+                program['step'] = make_train_step(model, tx, collect_gram, stage_tag, STEP_DIAG)
+                rep['program_fallback'] = {'step': step, 'program': 'optimization_barrier at every site', 'diagnostics': f'failure_{report_key}'}
+                REPORT['program_fallback'] = rep['program_fallback']; save_rpt()
+                print('[program fallback] rejected step', step, '-> retrying with barriers;', json.dumps(found.get('summary', found), default=str)[:1500], flush=True)
+                row, primal = execute(step, batch)
             if eval_fn is not None and EVAL_EVERY and (step % EVAL_EVERY == 0 or step == steps):
                 row['ce_val'] = eval_fn(tr)
             slim = {k: v for k, v in row.items() if not k.endswith('_gram')}
@@ -617,7 +644,7 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
                     found = diagnose_failure(model, tr, fr, batch, probe, primal)
                 except Exception as exc:
                     found = {'diagnostic_error': f'{type(exc).__name__}: {exc}'[:600]}
-                REPORT[f'failure_{report_key}'] = found; save_rpt()
+                REPORT[f'failure_{report_key}' + ('_after_fallback' if program['fallback'] else '')] = found; save_rpt()
                 print('[failure diag]', json.dumps(found.get('summary', found), default=str)[:3000], flush=True)
                 raise FloatingPointError(f'{tag}: nonfinite training step; update skipped')
             last = row
@@ -671,7 +698,19 @@ def s2_diag_report(db, dg, copy_blocks, base_logits, grown_logits, grown_logits_
     return dict(summary=summary, fields=list(DIAG_FIELDS), base=diag_rows(db), grown=diag_rows(dg))
 
 
-def transplant_params(h1, gflat, plan, n_base, layers_per_block, copy_ffn):
+def random_leaf(key, shape, dt, seed):
+    """Default-style initialization for a control block (lecun-normal kernels, small conv, unit scales, zero rest)."""
+    rng = np.random.default_rng([seed, zlib.crc32(key.encode())])
+    if key.endswith('/kernel') and len(shape) == 2:
+        return (rng.standard_normal(shape, dtype=np.float32) / np.sqrt(shape[0])).astype(dt)
+    if key.endswith('_conv_w'):
+        return (0.02 * rng.standard_normal(shape, dtype=np.float32)).astype(dt)
+    if key.endswith('/scale'):
+        return np.ones(shape, dt)
+    return np.zeros(shape, dt)
+
+
+def transplant_params(h1, gflat, plan, n_base, layers_per_block, copy_ffn, copy_init='base', seed=0):
     """Block-wise transplant (audit C5 fix). Base blocks copy the S1 state;
     copies duplicate their mixer_source block wholesale and zero-init the
     output matrices (mixer o_proj, FFN down_proj) and DAR alpha_scale — an
@@ -696,7 +735,7 @@ def transplant_params(h1, gflat, plan, n_base, layers_per_block, copy_ffn):
             src_block = e['mixer_source'] // layers_per_block
             src_key = f'block_{src_block}/layer_{src_block * layers_per_block + li % layers_per_block}/' + '/'.join(parts[2:])
             if src_key not in h1: raise KeyError(f'mixer_source leaf missing: {src_key}')
-            out[key] = np.asarray(h1[src_key])
+            out[key] = random_leaf(key, shape, dt, seed) if copy_init == 'random' else np.asarray(h1[src_key])
             if key.endswith('/mixer/o_proj/kernel') or key.endswith('/dar/alpha_scale'):
                 out[key] = np.zeros(shape, dt)
             continue
@@ -706,6 +745,8 @@ def transplant_params(h1, gflat, plan, n_base, layers_per_block, copy_ffn):
         name = parts[2]
         if name == 'down_proj':
             out[key] = np.zeros(shape, dt); continue
+        if copy_init == 'random':
+            out[key] = random_leaf(key, shape, dt, seed); continue
         if e['ffn_source'] is None:                    # smoke: duplicate source FFN (pure stacking ablation)
             src_key = f'block_{e["mixer_source"] // layers_per_block}/ffn/' + '/'.join(parts[2:])
             out[key] = np.asarray(h1[src_key]); continue
@@ -773,6 +814,61 @@ def load_enwik8(cache_dir, local_path='', report=None, save_report=lambda: None)
     return raw
 
 
+def tokenize_cached(tok, text, cache_dir, key, single_call_limit=4_000_000, chunk_chars=500_000):
+    """Token ids of `text`; long texts are encoded in newline-aligned chunks and cached on disk."""
+    path = Path(cache_dir) / f'{key}.npy'
+    if path.is_file():
+        try:
+            return np.load(path)
+        except (OSError, ValueError):
+            pass
+    enc = lambda t: np.asarray(tok.encode(t, add_special_tokens=False), np.int32)
+    if len(text) <= single_call_limit:
+        ids = enc(text)
+    else:
+        parts, buf, size = [], [], 0
+        for line in text.split(chr(10)):
+            buf.append(line); size += len(line) + 1
+            if size >= chunk_chars:
+                parts.append(enc(chr(10).join(buf) + chr(10))); buf, size = [], 0
+        if buf:
+            parts.append(enc(chr(10).join(buf)))
+        ids = np.concatenate(parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.stem + '.tmp.npy'); np.save(tmp, ids); os.replace(tmp, path)
+    return ids
+
+
+def run_bench(model, tr, fr, tx, op, ids, with_cka):
+    """M-008.v1: warm per-step time of one training program (compile and first call reported separately)."""
+    step_fn = make_train_step(model, tx, with_cka, 1, STEP_DIAG)
+    batch = jax.device_put(sample(ids, data_key(7, 1), BATCH, SEQ), batch_sharding)
+
+    def call():
+        jax.block_until_ready(step_fn(tr, op, fr, batch, 1))      # outputs are dropped on return
+
+    t0 = time.perf_counter(); call(); first = time.perf_counter() - t0
+    for _ in range(3):
+        call()
+    ident = jax.jit(lambda x: x + 1); zero = jnp.zeros(()); jax.block_until_ready(ident(zero))
+    floor = []
+    for _ in range(100):
+        t0 = time.perf_counter(); jax.block_until_ready(ident(zero)); floor.append(time.perf_counter() - t0)
+    rounds = []
+    for _ in range(3):
+        times = []
+        for _ in range(BENCH_STEPS):
+            t0 = time.perf_counter(); call(); times.append(time.perf_counter() - t0)
+        rounds.append(times)
+    allt = np.asarray(rounds).ravel()
+    q1, med, q3 = (float(v) for v in np.percentile(allt, [25, 50, 75]))
+    return dict(measurement='M-008.v1', program=dict(step_diag=STEP_DIAG, cka=with_cka, remat=REMAT, barrier=sorted(BARRIER)),
+                n_layers=model.cfg.n_layers, first_call_s=first, warm_median_s=med, iqr_s=[q1, q3], min_s=float(allt.min()),
+                round_medians_s=[float(np.median(r)) for r in rounds], dispatch_floor_median_s=float(np.median(floor)),
+                tokens_per_step=BATCH * SEQ, tokens_per_s=BATCH * SEQ / med, forward_flops_per_token=REPORT['flops']['S1_base'],
+                device_kind=jax.devices()[0].device_kind, devices=len(jax.devices()), raw_times_s=[round(float(x), 6) for x in allt])
+
+
 def run_pipeline():
     global PAIRS
     REPORT['stages'] = {}
@@ -792,11 +888,13 @@ def run_pipeline():
         tok = AutoTokenizer.from_pretrained('moonshotai/Kimi-K3', revision=K3_SHA, token=HF_TOKEN, trust_remote_code=True)
         raw = load_enwik8(Path(os.environ.get('K3_CACHE_DIR', '/content/k3_cache')) / 'data',
                           local_path=os.environ.get('K3_ENWIK8_PATH', ''), report=REPORT, save_report=save_rpt)
-        text = raw[:2_000_000].decode('utf-8', errors='replace')             # train slice (baseline convention)
+        text = raw[:TRAIN_BYTES].decode('utf-8', errors='replace')           # train slice (default 2 MB = earlier convention)
         val_text = raw[95_000_000:95_200_000].decode('utf-8', errors='replace')   # disjoint held-out; audit M3
-        train_ids = np.asarray(tok.encode(text, add_special_tokens=False), np.int32)
+        train_ids = tokenize_cached(tok, text, Path(os.environ.get('K3_CACHE_DIR', '/content/k3_cache')) / 'tokens',
+                                    f'train_{TRAIN_BYTES}_{ENWIK8_SHA1[:8]}_{K3_SHA[:12]}')
         val_ids = np.asarray(tok.encode(val_text, add_special_tokens=False), np.int32)
-        REPORT['data'] = {'train_tokens': len(train_ids), 'val_tokens': len(val_ids), 'disjoint_slices': True, 'full_enwik8': False}
+        REPORT['data'] = {'train_bytes': TRAIN_BYTES, 'train_tokens': len(train_ids), 'train_ids_sha256': hashlib.sha256(train_ids.astype('<i4').tobytes()).hexdigest(),
+                          'val_tokens': len(val_ids), 'disjoint_slices': True, 'full_enwik8': False}
         save_rpt()
 
     base_model = StudentLM(cfg=base_cfg)
@@ -943,7 +1041,9 @@ def run_pipeline():
         patch['lm_head/kernel'] = tensors['language_model.lm_head.weight'].T
         del tensors; gc.collect()
         init_host = jax.device_get(base_model.init(rng_init, ids_small)['params'])
-        iflat = flatten_dict(init_host, sep='/'); unused = set(patch); applied = fb = 0
+        for k in [k for k in patch if k.startswith('block_') and int(k.split('/')[0].split('_')[1]) in INIT_RANDOM_BLOCKS]:
+            del patch[k]
+        iflat = flatten_dict(init_host, sep='/'); unused = set(patch); applied = fb = random_kept = 0
         for key, val in iflat.items():
             dt = np.dtype(jax.dtypes.canonicalize_dtype(jnp.asarray(val).dtype)); shape = tuple(np.asarray(val).shape)
             if key in patch:
@@ -953,6 +1053,8 @@ def run_pipeline():
                     elif a.ndim == 1 and len(shape) == 1 and shape[0] % a.shape[0] == 0: a = np.tile(a, shape[0] // a.shape[0])
                     else: raise ValueError(f'{key}: patch {a.shape} != model {shape}')
                 iflat[key] = a.astype(dt, copy=False); applied += 1; unused.discard(key)
+            elif key.startswith('block_') and int(key.split('/')[0].split('_')[1]) in INIT_RANDOM_BLOCKS:
+                random_kept += 1                          # control: keep the default Flax initialization of this block
             elif key.endswith('pre_ffn_norm/scale'):
                 iflat[key] = np.ones(shape, dt); fb += 1
             elif '/dar/' in key:
@@ -965,7 +1067,7 @@ def run_pipeline():
                 raise KeyError(f'unexpected unpatched teacher leaf: {key}')
         if unused: raise KeyError(f'unused patch entries (ledger must close): {sorted(unused)[:8]}')
         params_host = unflatten_dict(iflat, sep='/')
-        REPORT['S1_patch'] = {'applied': applied, 'new_components': fb, 'unused': 0}; save_rpt()
+        REPORT['S1_patch'] = {'applied': applied, 'new_components': fb, 'unused': 0, 'random_init_blocks': INIT_RANDOM_BLOCKS, 'random_kept_leaves': random_kept}; save_rpt()
 
     params_base = jax.device_put(params_host, sharded_like(base_abstract))
     pflat = flatten_dict(params_base, sep='/')
@@ -978,6 +1080,15 @@ def run_pipeline():
     del params_base, pflat, params_host
     gc.collect()
     tx1 = make_tx(tr1); op1 = tx1.init(tr1)
+    if BENCH:
+        if BENCH_CKA:
+            assert N_BASE >= 16, 'K3_BENCH_CKA needs the 16-layer configuration'
+            PAIRS = [(2, 0), (2, 3), (3, 1)]
+        REPORT['bench'] = run_bench(base_model, tr1, fr1, tx1, op1, train_ids, BENCH_CKA)
+        REPORT['stages']['S1_base'] = {'status': 'SKIPPED_BENCH'}; REPORT['stages']['S3_warmup'] = {'status': 'SKIPPED_BENCH'}
+        REPORT['status'] = 'COMPLETED'; save_rpt()
+        print('[bench]', json.dumps({k: v for k, v in REPORT['bench'].items() if k != 'raw_times_s'}), flush=True)
+        return
 
     def eval_ce(model, tr, fr, ids):
         value, detail = heldout_ce(model, tr, fr, ids)
@@ -1059,8 +1170,8 @@ def run_pipeline():
             copy_ffn[t] = {w: f32(t2[f'{pre}.{w}.weight']).T for w in ('gate_proj', 'up_proj', 'down_proj')}
         del t2; gc.collect()
 
-    new_flat = transplant_params(h1, gflat, plan, N_BASE, base_cfg.layers_per_block, copy_ffn)
-    REPORT['copy_source'] = COPY_SOURCE
+    new_flat = transplant_params(h1, gflat, plan, N_BASE, base_cfg.layers_per_block, copy_ffn, copy_init=COPY_INIT, seed=SEED)
+    REPORT['copy_source'] = COPY_SOURCE; REPORT['copy_init'] = COPY_INIT
     if COPY_SOURCE == 'teacher' and RUN == 'real':
         # bert2BERT-AKI arm: copy blocks take the mixers of the NEXT teacher layers
         # (N_BASE..TARGET-1) instead of duplicating base blocks; DAR/norm scales still

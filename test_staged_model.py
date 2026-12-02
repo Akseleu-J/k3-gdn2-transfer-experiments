@@ -184,4 +184,33 @@ check('barriers_keep_function', float(np.abs(plain - barred).max()) < 1e-3, f'{f
 names = [v['name'] for v in st.probe_variants()]
 check('probe_variants_unique_and_reference_first', len(names) == len(set(names)) == 18 and names[:2] == ['orig', 'orig_repeat'], str(len(names)))
 
+# (xi) E017 controls: random copies keep the identity; the token cache and chunking are exact
+import tempfile
+rand = st.transplant_params(h1, gflat, plan, 8, 4, {}, copy_init='random', seed=3)
+check('random_copies_differ_from_source', not np.array_equal(np.asarray(rand['block_2/layer_8/mixer/q_proj/kernel']), np.asarray(h1['block_0/layer_0/mixer/q_proj/kernel'])))
+check('random_copies_zero_outputs', all(not np.any(np.asarray(rand[k])) for k in ('block_2/layer_8/mixer/o_proj/kernel', 'block_2/ffn/down_proj/kernel', 'block_3/layer_12/dar/alpha_scale')))
+check('random_copies_deterministic_per_seed', np.array_equal(np.asarray(rand['block_3/ffn/gate_proj/kernel']),
+      np.asarray(st.transplant_params(h1, gflat, plan, 8, 4, {}, copy_init='random', seed=3)['block_3/ffn/gate_proj/kernel']))
+      and not np.array_equal(np.asarray(rand['block_3/ffn/gate_proj/kernel']),
+      np.asarray(st.transplant_params(h1, gflat, plan, 8, 4, {}, copy_init='random', seed=4)['block_3/ffn/gate_proj/kernel'])))
+lr = np.asarray(grown_model.apply({'params': unflatten_dict(rand, sep='/')}, probe_ids).astype(jnp.float32))
+check('random_copies_identity_at_growth', float(np.abs(lr - lb_np).max()) < 1e-4 if (lb_np := np.asarray(lb)) is not None else False, f'{float(np.abs(lr - lb_np).max()):.2e}')
+
+
+class FakeTok:
+    calls = 0
+    def encode(self, text, add_special_tokens=False):
+        FakeTok.calls += 1
+        return [ord(c) % 251 for c in text]
+
+
+text = ('abc def' + chr(10)) * 400
+reference = np.asarray([ord(c) % 251 for c in text], np.int32)
+with tempfile.TemporaryDirectory() as cache:
+    first = st.tokenize_cached(FakeTok(), text, cache, 'k', single_call_limit=100, chunk_chars=500)
+    calls = FakeTok.calls
+    second = st.tokenize_cached(FakeTok(), text, cache, 'k', single_call_limit=100, chunk_chars=500)
+check('tokenize_chunked_equals_single_call', np.array_equal(first, reference) and calls > 1, f'{calls} chunks')
+check('tokenize_cache_hit_skips_encoding', np.array_equal(second, reference) and FakeTok.calls == calls)
+
 print(f'ALL {len(results)} STAGED-MODEL CHECKS PASS')

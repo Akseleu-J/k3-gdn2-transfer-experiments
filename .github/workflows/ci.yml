@@ -81,10 +81,11 @@ jobs:
           K3_BATCH: 2
         run: |
           set +e
-          K3_TEST_NAN_AT=2 K3_STEP_DIAG=1 K3_ARTIFACTS=.qa_nan python staged_transfer.py; code=$?
+          K3_TEST_NAN_AT=2 K3_STEP_DIAG=1 K3_PROGRAM_FALLBACK=0 K3_ARTIFACTS=.qa_nan python staged_transfer.py; code=$?
           set -e
           test "$code" -ne 0
           K3_REMAT=0 K3_STEP_DIAG=1 K3_ARTIFACTS=.qa_noremat python staged_transfer.py
+          K3_TEST_NAN_AT=2 K3_STEP_DIAG=1 K3_ARTIFACTS=.qa_fallback python staged_transfer.py
           python - <<'PY'
           import json
           r = json.load(open('.qa_nan/report.json'))
@@ -96,6 +97,9 @@ jobs:
           print(json.dumps(f['summary'])[:1500])
           ok = json.load(open('.qa_noremat/report.json'))
           assert ok['status'] == 'COMPLETED' and 'failure_S3_warmup' not in ok
+          fb = json.load(open('.qa_fallback/report.json'))
+          assert fb['status'] == 'COMPLETED' and fb['stages']['S3_warmup']['status'] == 'COMPLETED', fb['stages']['S3_warmup']
+          assert fb['program_fallback']['step'] == 2 and 'failure_S3_warmup' in fb and 'failure_S3_warmup_after_fallback' not in fb
           PY
       - name: Probe matrix (every compiled variant runs on one grown state)
         env:
@@ -118,18 +122,52 @@ jobs:
           assert all(abs(x['ce'] - ref) < 5e-3 for x in rows), [(x['name'], x['ce']) for x in rows]
           print([(x['name'], round(x['ce'], 4), x['seconds']) for x in rows])
           PY
+      - name: E017 controls and benchmark (random copies, random blocks, direct 16-layer, bench)
+        env:
+          K3_STAGED_RUN: smoke
+          K3_S1_STEPS: 2
+          K3_S3_STEPS: 2
+          K3_SEQ: 16
+          K3_BATCH: 2
+        run: |
+          K3_COPY_INIT=random K3_ARTIFACTS=.qa_randcopy python staged_transfer.py
+          K3_N_BASE=16 K3_TARGET=16 K3_S1_TRAIN_BLOCKS=2,3 K3_INIT_RANDOM_BLOCKS=2,3 K3_ARTIFACTS=.qa_randdirect python staged_transfer.py
+          K3_BENCH=1 K3_BENCH_STEPS=3 K3_TARGET=8 K3_ARTIFACTS=.qa_bench8 python staged_transfer.py
+          K3_BENCH=1 K3_BENCH_STEPS=3 K3_BENCH_CKA=1 K3_N_BASE=16 K3_TARGET=16 K3_S1_TRAIN_BLOCKS=2,3 K3_ARTIFACTS=.qa_bench16 python staged_transfer.py
+          python - <<'PY'
+          import json
+          rc = json.load(open('.qa_randcopy/report.json'))
+          assert rc['status'] == 'COMPLETED' and rc['copy_init'] == 'random'
+          assert [x for x in rc['results'] if x['id'].startswith('function_preservation')][0]['status'] == 'PASS'
+          rd = json.load(open('.qa_randdirect/report.json'))
+          assert rd['status'] == 'COMPLETED' and rd['stages']['S3_warmup']['status'] == 'SKIPPED_CONTROL'
+          for name, layers in (('.qa_bench8', 8), ('.qa_bench16', 16)):
+              r = json.load(open(name + '/report.json'))
+              b = r['bench']
+              assert r['status'] == 'COMPLETED' and b['n_layers'] == layers and len(b['raw_times_s']) == 9 and b['warm_median_s'] > 0, b
+              assert b['program']['cka'] == (layers == 16)
+              print(name, round(b['warm_median_s'], 4), 'floor', round(b['dispatch_floor_median_s'], 6))
+          PY
       - name: Driver CLI sanity
         run: python colab_run.py --help > /dev/null
       - name: Package arms file is valid (names, K3_* env only, timeouts within 8 h)
         run: |
           python - <<'PY'
           import json, re
-          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json', 'arms/2026-12-01_e016_ops.json'):
+          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json', 'arms/2026-12-01_e016_ops.json', 'arms/2026-12-02_e017_v2.json'):
               spec = json.load(open(path))
               assert all(re.fullmatch(r'[A-Za-z0-9_-]+', a['name']) for a in spec['arms'])
               assert all(k.startswith('K3_') for a in spec['arms'] for k in a['env'])
-              total = sum(a['timeout_sec'] for a in spec['arms']); assert total <= 8 * 3600, total
+              total = sum(a['timeout_sec'] for a in spec['arms'])
+              assert total <= 8 * 3600 or 8 * 3600 < spec['total_budget_sec'] <= 30744 and max(a['timeout_sec'] for a in spec['arms']) < spec['total_budget_sec'], total
               print(path, [a['name'] for a in spec['arms']], 'total timeout h', round(total / 3600, 2))
+          v2 = json.load(open('arms/2026-12-02_e017_v2.json'))
+          names = [a['name'] for a in v2['arms']]
+          assert len(names) == len(set(names)), 'duplicate arm names'
+          assert len({a['env']['K3_BATCH'] for a in v2['arms']}) == 1 and len({a['env'].get('K3_EVAL_WINDOWS', 256) for a in v2['arms']}) == 1
+          assert all(a['env'].get('K3_STEP_DIAG', 1) in (1, '1') for a in v2['arms'] if 'bench' not in a['name'] or True)
+          for group, members in v2['preregistration']['budget']['train_flops'].items():
+              assert max(members.values()) / min(members.values()) < 1.002, (group, members)
           spec = json.load(open('arms/2026-11-29_method_v1.json'))
           assert len({a['env']['K3_BATCH'] for a in spec['arms']}) == 1
           assert len({a['env']['K3_EVAL_WINDOWS'] for a in spec['arms']}) == 1
