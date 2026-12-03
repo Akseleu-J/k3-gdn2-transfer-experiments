@@ -148,6 +148,18 @@ jobs:
               assert b['program']['cka'] == (layers == 16)
               print(name, round(b['warm_median_s'], 4), 'floor', round(b['dispatch_floor_median_s'], 6))
           PY
+      - name: Student revision v2 still runs (reproduction of E013-E017 math)
+        env:
+          K3_STAGED_RUN: smoke
+          K3_S1_STEPS: 2
+          K3_S3_STEPS: 2
+          K3_SEQ: 16
+          K3_BATCH: 2
+          K3_STUDENT_REV: v2
+          K3_ARTIFACTS: .qa_rev2
+        run: |
+          python staged_transfer.py
+          python -c "import json; r=json.load(open('.qa_rev2/report.json')); assert r['status']=='COMPLETED' and r['env']['student_rev']=='v2'"
       - name: Driver CLI sanity
         run: python colab_run.py --help > /dev/null
       - name: Package arms file is valid (names, K3_* env only, timeouts within 8 h)

@@ -213,4 +213,71 @@ with tempfile.TemporaryDirectory() as cache:
 check('tokenize_chunked_equals_single_call', np.array_equal(first, reference) and calls > 1, f'{calls} chunks')
 check('tokenize_cache_hit_skips_encoding', np.array_equal(second, reference) and FakeTok.calls == calls)
 
+# (xii) student v3 against the teacher formulas (research/MATH_AUDIT_2026-12-03.md)
+import dataclasses
+check('student_rev_default_v3', st.STUDENT_REV == 'v3' and BASE.rev == 'v3' and BASE.norm_eps == 1e-5 and abs(BASE.kda_q_scale - 8 ** -0.5) < 1e-12)
+v2 = dataclasses.replace(BASE, rev='v2')
+check('student_rev_v2_reproduces_old_constants', v2.norm_eps == 1e-6 and v2.kda_q_scale == 1.0)
+
+
+def kda_reference(p, x, H, Dh, scale):
+    """KimiDeltaAttention + fla naive_recurrent_kda written independently in float64 numpy."""
+    a = lambda *k: np.asarray(p['/'.join(k)], np.float64)
+    B, L, _ = x.shape; sig = lambda z: 1 / (1 + np.exp(-z))
+
+    def conv(n):
+        u = x @ a(f'{n}_proj', 'kernel'); pad = np.concatenate([np.zeros((B, 3, u.shape[-1])), u], 1)
+        y = sum(pad[:, j:j + L] * a(f'{n}_conv_w')[:, j] for j in range(4)) + a(f'{n}_conv_b')
+        return (y / (1 + np.exp(-y)) * 1.0).reshape(B, L, H, Dh)
+    q, k, v = conv('q'), conv('k'), conv('v')
+    q, k = (z / np.sqrt((z * z).sum(-1, keepdims=True) + 1e-12) for z in (q, k))
+    beta = sig(x @ a('write_gate', 'kernel') + a('write_gate', 'bias')).reshape(B, L, H, Dh)[..., 0]
+    f = (x @ a('f_a_proj', 'kernel') @ a('f_b_proj', 'kernel')).reshape(B, L, H, Dh) + a('dt_bias').reshape(H, Dh)
+    g = -5 * sig(np.exp(a('decay_a'))[None, None, :, None] * f)
+    S = np.zeros((B, H, Dh, Dh)); out = np.zeros((B, L, H, Dh))      # S[b, h, key, value]
+    for i in range(L):
+        S = S * np.exp(g[:, i])[..., None]
+        S = S + np.einsum('bhk,bhv->bhkv', beta[:, i, :, None] * k[:, i], v[:, i] - np.einsum('bhk,bhkv->bhv', k[:, i], S))
+        out[:, i] = np.einsum('bhk,bhkv->bhv', q[:, i] * scale, S)
+    n = out / np.sqrt((out * out).mean(-1, keepdims=True) + 1e-5) * a('o_norm', 'scale')
+    rep = n.reshape(B, L, H * Dh) * sig(x @ a('out_gate', 'kernel'))
+    return rep @ a('o_proj', 'kernel')
+
+
+old_bf = dict(st.BF)
+st.BF.update(dtype=jnp.float32, param_dtype=jnp.float32)
+try:
+    mcfg = dataclasses.replace(BASE, n_heads=2, d_head=4, d_model=12)
+    mix = st.GDN2Mixer(cfg=mcfg)
+    xr = np.random.default_rng(11).normal(size=(2, 9, 12)).astype(np.float32)
+    flatp = {k: np.asarray(val, np.float32) for k, val in flatten_dict(mix.init(jax.random.PRNGKey(3), jnp.asarray(xr))['params'], sep='/').items()}
+    r = np.random.default_rng(12)
+    flatp = {k: (r.normal(0, 0.4, val.shape).astype(np.float32) if k != 'o_norm/scale' else np.full(val.shape, 0.7, np.float32)) for k, val in flatp.items()}
+    head_gate = r.normal(0, 0.4, (12, 2)).astype(np.float32)          # teacher b_proj: one beta per head
+    for n in ('erase_gate', 'write_gate'):
+        flatp[f'{n}/kernel'] = np.repeat(head_gate, 4, axis=1); flatp[f'{n}/bias'] = np.zeros(8, np.float32)
+    got = np.asarray(mix.apply({'params': unflatten_dict(flatp, sep='/')}, jnp.asarray(xr))[0], np.float64)
+finally:
+    st.BF.clear(); st.BF.update(old_bf)
+want = kda_reference(flatp, xr.astype(np.float64), 2, 4, 4 ** -0.5)
+err = float(np.abs(got - want).max() / np.abs(want).max())
+check('v3_kda_mixer_matches_teacher_formula', err < 1e-4, f'relative max error {err:.2e}')
+
+fake = {n: np.random.default_rng(i).normal(size=(32, 16) if 'gate_proj' in n or 'up_proj' in n else ((16, 32) if 'down_proj' in n else (16,))).astype(np.float32)
+        for i, n in enumerate(st.teacher_ffn_names(7, 'v3'))}
+ff = st.teacher_ffn(fake, 7, 'v3')
+check('v3_ffn_takes_post_attention_norm', np.array_equal(ff['pre_ffn_norm'], fake['language_model.model.layers.7.post_attention_layernorm.weight'])
+      and ff['gate_proj'].shape == (16, 32) and ff['down_proj'].shape == (32, 16))
+check('v2_ffn_has_no_norm', 'pre_ffn_norm' not in st.teacher_ffn(fake, 7, 'v2') and len(st.teacher_ffn_names(7, 'v2')) == 3)
+plan_t = [dict(e) for e in plan]
+for e in plan_t:
+    if e['role'] == 'copy': e['ffn_source'] = 7
+small = {'gate_proj': ff['gate_proj'], 'up_proj': ff['up_proj'], 'down_proj': ff['down_proj'], 'pre_ffn_norm': np.full(16, 0.04, np.float32)}
+nf = st.transplant_params(h1, gflat, plan_t, 8, 4, {7: small})
+check('v3_copy_gets_teacher_norm', np.allclose(np.asarray(nf['block_2/pre_ffn_norm/scale'], np.float32), 0.04, atol=1e-3)
+      and np.array_equal(np.asarray(nf['block_0/pre_ffn_norm/scale']), np.asarray(h1['block_0/pre_ffn_norm/scale'])))
+lt = np.asarray(grown_model.apply({'params': unflatten_dict(nf, sep='/')}, probe_ids).astype(jnp.float32))
+check('v3_identity_at_growth_with_teacher_norm', float(np.abs(lt - lb_np).max()) < 1e-4, f'{float(np.abs(lt - lb_np).max()):.2e}')
+check('random_copy_keeps_unit_norm', np.allclose(np.asarray(st.transplant_params(h1, gflat, plan_t, 8, 4, {7: small}, copy_init='random')['block_2/pre_ffn_norm/scale'], np.float32), 1.0))
+
 print(f'ALL {len(results)} STAGED-MODEL CHECKS PASS')

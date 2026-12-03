@@ -62,6 +62,10 @@ TRAIN_BYTES = int(os.environ.get('K3_TRAIN_BYTES', 2_000_000))   # enwik8 prefix
 INIT_RANDOM_BLOCKS = [int(x) for x in os.environ.get('K3_INIT_RANDOM_BLOCKS', '').split(',') if x.strip()]   # control: default Flax init
 COPY_INIT = os.environ.get('K3_COPY_INIT', 'base')        # 'base': duplicate trained blocks; 'random': random copies, zero outputs
 assert COPY_INIT in ('base', 'random'), COPY_INIT
+# Student revision (research/MATH_AUDIT_2026-12-03.md). v3 follows the teacher in three places: FFN input norm =
+# post_attention_layernorm of the FFN source layer, KDA query scale head_dim^-0.5, RMS eps 1e-5. v2 = E013-E017.
+STUDENT_REV = os.environ.get('K3_STUDENT_REV', 'v3')
+assert STUDENT_REV in ('v2', 'v3'), STUDENT_REV
 BENCH = os.environ.get('K3_BENCH', '0') == '1'            # M-008: time the training step only, no training
 BENCH_STEPS = int(os.environ.get('K3_BENCH_STEPS', 20))
 BENCH_CKA = os.environ.get('K3_BENCH_CKA', '0') == '1'
@@ -133,7 +137,7 @@ def reshard_host(tree):
 REPORT['env'] = {'python': sys.version, 'jax': jax.__version__, 'backend': jax.default_backend(),
                  'devices': [str(x) for x in devices], 'run': RUN, 'stages': {'S1': S1_STEPS, 'S3': S3_STEPS, 'S4': S4_STEPS},
                  'lambda_orth': LAMBDA_ORTH, 'cka_tokens': CKA_TOKENS, 'n_base': N_BASE, 'target': TARGET,
-                 'seq': SEQ, 'batch': BATCH, 'seed': SEED}
+                 'seq': SEQ, 'batch': BATCH, 'seed': SEED, 'student_rev': STUDENT_REV}
 REPORT['packages'] = {k: importlib.metadata.version(k) for k in ['jax', 'jaxlib', 'flax', 'optax', 'numpy', 'ml_dtypes', 'requests']}
 save_rpt()
 HF_TOKEN = os.environ.get('HF_TOKEN')
@@ -171,6 +175,11 @@ class StudentConfig:
     tie_embeddings: bool = False; n_heads: int = 32; d_head: int = 128; mla_positions: Tuple[int, ...] = (3, 7, 11, 15)
     q_lora_rank: int = 1536; kv_lora_rank: int = 512; qk_rope_head_dim: int = 64; rope_theta: float = 10000.0
     d_ff: int = 6144; d_conv: int = 4; dar_latent: int = 256
+    rev: str = STUDENT_REV
+    @property
+    def norm_eps(self): return 1e-5 if self.rev == 'v3' else 1e-6
+    @property
+    def kda_q_scale(self): return self.d_head ** -0.5 if self.rev == 'v3' else 1.0
     @property
     def d_attn_proj(self): return self.n_heads * self.d_head
 
@@ -228,6 +237,8 @@ class GDN2Mixer(nn.Module):
         v = jax.nn.silu(short_conv("v", D("v_proj", Pp)(x))).reshape(B, L, H, Dh)
         l2n = lambda t: t * jax.lax.rsqrt(jnp.sum(t * t, -1, keepdims=True) + eps ** 2)
         q, k = l2n(q), l2n(k)
+        if cfg.rev == 'v3':
+            q = q * cfg.kda_q_scale                      # teacher KDA kernel: queries are scaled by head_dim^-0.5
         erase = jax.nn.sigmoid(D("erase_gate", Pp, True)(x)).reshape(B, L, H, Dh)
         write = jax.nn.sigmoid(D("write_gate", Pp, True)(x)).reshape(B, L, H, Dh)
         decay_a = self.param("decay_a", nn.initializers.zeros, (H,)).astype(jnp.float32)
@@ -297,7 +308,7 @@ class DARLayer(nn.Module):
         dar = DeltaAttentionResidual(self.cfg.d_model, self.cfg.dar_latent, name="dar")(x, src)
         b = self.layer_idx // self.cfg.layers_per_block
         x1 = _bar(x + dar, 'dar', b)
-        nx = _bar(nn.RMSNorm(epsilon=1e-6, param_dtype=jnp.bfloat16, name="pre_sublayer_norm")(x1), 'norm', b)
+        nx = _bar(nn.RMSNorm(epsilon=self.cfg.norm_eps, param_dtype=jnp.bfloat16, name="pre_sublayer_norm")(x1), 'norm', b)
         if self.layer_idx in self.cfg.mla_positions:
             d, mrep, inner = MLAMixer(cfg=self.cfg, name="mixer")(nx, cos, sin)
         else:
@@ -318,7 +329,7 @@ class DARBlock(nn.Module):
             ld.append(d); mreps.append(mrep); diags.append(dg)
             x = x + d
         nh = jnp.concatenate([history, sum(ld)[None]], 0)
-        nx = nn.RMSNorm(epsilon=1e-6, param_dtype=jnp.bfloat16, name="pre_ffn_norm")(x)
+        nx = nn.RMSNorm(epsilon=self.cfg.norm_eps, param_dtype=jnp.bfloat16, name="pre_ffn_norm")(x)
         f, frep = _bar(FFNSublayer(cfg=self.cfg, name="ffn")(nx), 'ffn', self.block_idx)
         diags.append(_diag_row(x, jnp.zeros((), jnp.float32), nx, frep, f, jnp.zeros((), jnp.float32)))
         x = _bar(x + f, 'block', self.block_idx)
@@ -337,7 +348,7 @@ class StudentLM(nn.Module):
         for bi in range(self.cfg.num_blocks):
             x, hist, mr, fr, dg = RB(cfg=self.cfg, block_idx=bi, layer_idx_start=bi * self.cfg.layers_per_block, name=f"block_{bi}")(x, hist, cos, sin)
             mrs.append(mr); frs.append(fr); dgs.append(dg)
-        x = nn.RMSNorm(epsilon=1e-6, param_dtype=jnp.bfloat16, name="final_norm")(x)
+        x = nn.RMSNorm(epsilon=self.cfg.norm_eps, param_dtype=jnp.bfloat16, name="final_norm")(x)
         logits = embed.attend(x) if self.cfg.tie_embeddings else nn.Dense(self.cfg.vocab, use_bias=False, name="lm_head", **BF)(x)
         if not collect_blocks:
             return logits
@@ -698,6 +709,21 @@ def s2_diag_report(db, dg, copy_blocks, base_logits, grown_logits, grown_logits_
     return dict(summary=summary, fields=list(DIAG_FIELDS), base=diag_rows(db), grown=diag_rows(dg))
 
 
+def teacher_ffn_names(layer, rev):
+    p = f'language_model.model.layers.{layer}'
+    names = [f'{p}.block_sparse_moe.shared_experts.{w}.weight' for w in ('gate_proj', 'up_proj', 'down_proj')]
+    return names + ([f'{p}.post_attention_layernorm.weight'] if rev == 'v3' else [])
+
+
+def teacher_ffn(tensors, layer, rev):
+    """Student FFN leaves taken from one teacher layer: shared-expert matrices and, from v3, the norm that feeds them."""
+    p = f'language_model.model.layers.{layer}'
+    out = {w: np.asarray(tensors[f'{p}.block_sparse_moe.shared_experts.{w}.weight']).T for w in ('gate_proj', 'up_proj', 'down_proj')}
+    if rev == 'v3':
+        out['pre_ffn_norm'] = np.asarray(tensors[f'{p}.post_attention_layernorm.weight'])
+    return out
+
+
 def random_leaf(key, shape, dt, seed):
     """Default-style initialization for a control block (lecun-normal kernels, small conv, unit scales, zero rest)."""
     rng = np.random.default_rng([seed, zlib.crc32(key.encode())])
@@ -740,7 +766,9 @@ def transplant_params(h1, gflat, plan, n_base, layers_per_block, copy_ffn, copy_
                 out[key] = np.zeros(shape, dt)
             continue
         if key == f'block_{blk}/pre_ffn_norm/scale':
-            out[key] = np.ones(shape, dt); continue
+            src = None if copy_init == 'random' or e['ffn_source'] is None else copy_ffn.get(e['ffn_source'], {}).get('pre_ffn_norm')
+            if src is not None and np.shape(src) != shape: raise ValueError(f'{key}: norm patch {np.shape(src)} != {shape}')
+            out[key] = np.ones(shape, dt) if src is None else np.asarray(src).astype(dt); continue
         if parts[1] != 'ffn': raise KeyError(f'unexpected grown leaf: {key}')
         name = parts[2]
         if name == 'down_proj':
@@ -992,7 +1020,7 @@ def run_pipeline():
         assert len(base_ffn) == base_cfg.num_blocks, f'K3_BASE_FFN_LAYERS needs 1 or {base_cfg.num_blocks} entries'
         need = [f'language_model.model.layers.{L}.{s}' for L in range(base_cfg.n_layers) for s in (MLA_SUF if L in base_cfg.mla_positions else KDA_SUF)]
         for t in sorted(set(base_ffn)):
-            need += [f'language_model.model.layers.{t}.block_sparse_moe.shared_experts.{w}.weight' for w in ('gate_proj', 'up_proj', 'down_proj')]
+            need += teacher_ffn_names(t, STUDENT_REV)
         need += ['language_model.model.embed_tokens.weight', 'language_model.model.norm.weight', 'language_model.lm_head.weight']
         missing = [n for n in need if n not in wm]
         if missing: raise KeyError(f'Missing required pretrained tensors: {missing}')
@@ -1032,9 +1060,8 @@ def run_pipeline():
             for k, v in (_mla if L in base_cfg.mla_positions else _kda)(L, H_s, Dh).items():
                 patch[f'block_{L // base_cfg.layers_per_block}/layer_{L}/{k}'] = v
         for bi in range(base_cfg.num_blocks):
-            sh = f'language_model.model.layers.{base_ffn[bi]}.block_sparse_moe.shared_experts'
-            G, U, Dn = (f32(tensors[f'{sh}.{w}.weight']) for w in ('gate_proj', 'up_proj', 'down_proj'))
-            patch[f'block_{bi}/ffn/gate_proj/kernel'] = G.T; patch[f'block_{bi}/ffn/up_proj/kernel'] = U.T; patch[f'block_{bi}/ffn/down_proj/kernel'] = Dn.T
+            for w, a in teacher_ffn(tensors, base_ffn[bi], STUDENT_REV).items():
+                patch[f'block_{bi}/pre_ffn_norm/scale' if w == 'pre_ffn_norm' else f'block_{bi}/ffn/{w}/kernel'] = a
         REPORT['base_ffn_layers'] = base_ffn
         patch['embed/embedding'] = tensors['language_model.model.embed_tokens.weight']
         patch['final_norm/scale'] = tensors['language_model.model.norm.weight']
@@ -1160,14 +1187,12 @@ def run_pipeline():
         ffn_layers = sorted({e['ffn_source'] for e in plan if e['role'] == 'copy' and e['ffn_source'] is not None})
         need2 = []
         for t in ffn_layers:
-            pre = f'language_model.model.layers.{t}.block_sparse_moe.shared_experts'
-            need2 += [f'{pre}.{w}.weight' for w in ('gate_proj', 'up_proj', 'down_proj')]
+            need2 += teacher_ffn_names(t, STUDENT_REV)
         missing2 = [n for n in need2 if n not in wm]
         if missing2: raise KeyError(f'Missing copy FFN tensors: {missing2}')
         t2 = fetch_tensors(need2, wm)
         for t in ffn_layers:
-            pre = f'language_model.model.layers.{t}.block_sparse_moe.shared_experts'
-            copy_ffn[t] = {w: f32(t2[f'{pre}.{w}.weight']).T for w in ('gate_proj', 'up_proj', 'down_proj')}
+            copy_ffn[t] = teacher_ffn(t2, t, STUDENT_REV)
         del t2; gc.collect()
 
     new_flat = transplant_params(h1, gflat, plan, N_BASE, base_cfg.layers_per_block, copy_ffn, copy_init=COPY_INIT, seed=SEED)
