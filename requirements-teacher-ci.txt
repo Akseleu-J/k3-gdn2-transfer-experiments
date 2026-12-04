@@ -4,3 +4,5 @@ triton==3.4.0
 transformers==4.57.1
 einops==0.8.1
 packaging
+# the Triton 3.4 interpreter relies on array-to-scalar conversions that newer NumPy rejects
+numpy==2.2.6
