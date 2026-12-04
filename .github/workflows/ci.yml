@@ -237,3 +237,37 @@ jobs:
         if: failure()
         shell: bash
         run: python .github/ci_annotate.py
+  teacher-reference:
+    # Executes third-party teacher code on random tiny weights: read-only token, no stored credentials, no secrets.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash .github/ci_shell.sh {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned stacks
+        run: |
+          pip install -r requirements-ci.txt
+          pip install -r requirements-teacher-ci.txt
+      - name: Fetch pinned teacher code and kernels
+        run: |
+          python -I fetch_teacher_code.py "$RUNNER_TEMP/teacher"
+          FLA_SHA=faa3c8a3ccbba777c98a2de5d7db4d2e628510dd
+          git init -q "$RUNNER_TEMP/fla"
+          git -C "$RUNNER_TEMP/fla" fetch -q --depth 1 https://github.com/fla-org/flash-linear-attention "$FLA_SHA"
+          git -C "$RUNNER_TEMP/fla" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/fla" rev-parse HEAD)" = "$FLA_SHA"
+      - name: Student block against the original teacher code
+        run: python -I test_teacher_reference.py "$RUNNER_TEMP/teacher" "$RUNNER_TEMP/fla"
+      - name: Publish failure tail as annotation
+        if: failure()
+        shell: bash
+        run: python .github/ci_annotate.py
