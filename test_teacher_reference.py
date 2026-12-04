@@ -12,6 +12,7 @@ Usage: python test_teacher_reference.py <teacher code dir> <flash-linear-attenti
 """
 import os
 os.environ['TRITON_INTERPRET'] = '1'
+import builtins
 import dataclasses
 import importlib
 import json
@@ -59,6 +60,17 @@ fla_modules.FusedRMSNormGated = importlib.import_module('fla.modules.norm.fused_
 bare('k3teacher', TEACHER)
 K3 = importlib.import_module('k3teacher.modeling_kimi_linear')
 Config = importlib.import_module('k3teacher.configuration_kimi_k3').KimiLinearConfig
+
+
+class LoopIndex(int):
+    """Compiled Triton loop variables are tensors with `.to()`; the interpreter hands out plain ints."""
+    def to(self, *args, **kwargs):
+        return self
+
+
+for module_name, module in list(sys.modules.items()):
+    if module_name.startswith('fla.') and module is not None:
+        module.range = lambda *args: map(LoopIndex, builtins.range(*args))
 
 results = []
 
