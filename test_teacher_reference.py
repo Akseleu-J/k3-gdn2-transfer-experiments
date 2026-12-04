@@ -15,6 +15,7 @@ os.environ['TRITON_INTERPRET'] = '1'
 import dataclasses
 import importlib
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -37,6 +38,7 @@ def bare(name, path):
 
 
 fla = bare('fla', FLA / 'fla')
+fla.__version__ = re.search(r"__version__\s*=\s*['\"]([^'\"]+)", (FLA / 'fla' / '__init__.py').read_text(encoding='utf-8')).group(1)
 fla_modules = bare('fla.modules', FLA / 'fla' / 'modules')
 fla.modules = fla_modules
 fla.ops = bare('fla.ops', FLA / 'fla' / 'ops')
