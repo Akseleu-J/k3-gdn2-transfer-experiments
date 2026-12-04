@@ -731,6 +731,46 @@ def teacher_ffn(tensors, layer, rev):
     return out
 
 
+# Teacher -> student leaf mapping. Teacher Linear weights are (out, in); student Dense kernels are (in, out) and
+# every transpose is explicit. Only the first H teacher heads are kept (audit D5).
+def teacher_kda_leaves(tensors, layer, H, Dh):
+    p = f'language_model.model.layers.{layer}'; a = f'{p}.self_attn'; Ps = H * Dh
+    T = lambda n: np.asarray(tensors[f'{a}.{n}'])
+    o = {}
+    for n in 'qkv':
+        o[f'mixer/{n}_proj/kernel'] = T(f'{n}_proj.weight')[:Ps].T
+        o[f'mixer/{n}_conv_w'] = T(f'{n}_conv1d.weight').reshape(-1, 4)[:Ps]
+    o['mixer/o_proj/kernel'] = T('o_proj.weight')[:, :Ps].T
+    o['mixer/out_gate/kernel'] = T('g_proj.weight')[:Ps].T
+    gate = np.repeat(T('b_proj.weight')[:H], Dh, axis=0).T           # one beta per head -> every channel of the head
+    o['mixer/erase_gate/kernel'] = gate; o['mixer/write_gate/kernel'] = gate
+    zero = np.zeros(Ps, np.float32)
+    o['mixer/erase_gate/bias'] = zero; o['mixer/write_gate/bias'] = zero
+    o['mixer/f_a_proj/kernel'] = T('f_a_proj.weight').T
+    o['mixer/f_b_proj/kernel'] = T('f_b_proj.weight')[:Ps].T
+    o['mixer/decay_a'] = T('A_log')[:H]
+    o['mixer/dt_bias'] = T('dt_bias')[:Ps]
+    o['mixer/o_norm/scale'] = T('o_norm.weight')
+    o['pre_sublayer_norm/scale'] = np.asarray(tensors[f'{p}.input_layernorm.weight'])
+    return o
+
+
+def teacher_mla_leaves(tensors, layer, H, Dh, rope_dim, kv_rank):
+    p = f'language_model.model.layers.{layer}'; a = f'{p}.self_attn'; Ps = H * Dh
+    T = lambda n: np.asarray(tensors[f'{a}.{n}'])
+    o = {}
+    o['mixer/q_a_proj/kernel'] = T('q_a_proj.weight').T
+    o['mixer/q_a_layernorm/scale'] = T('q_a_layernorm.weight')
+    o['mixer/q_b_proj/kernel'] = T('q_b_proj.weight')[:H * (Dh + rope_dim)].T
+    o['mixer/g_proj/kernel'] = T('g_proj.weight')[:Ps].T
+    o['mixer/kv_a_proj_with_mqa/kernel'] = T('kv_a_proj_with_mqa.weight').T
+    o['mixer/kv_a_layernorm/scale'] = T('kv_a_layernorm.weight')
+    o['mixer/kv_b_proj/kernel'] = T('kv_b_proj.weight').reshape(-1, 2 * Dh, kv_rank)[:H].reshape(2 * Ps, kv_rank).T
+    o['mixer/o_proj/kernel'] = T('o_proj.weight')[:, :Ps].T
+    o['pre_sublayer_norm/scale'] = np.asarray(tensors[f'{p}.input_layernorm.weight'])
+    return o
+
+
 def random_leaf(key, shape, dt, seed):
     """Default-style initialization for a control block (lecun-normal kernels, small conv, unit scales, zero rest)."""
     rng = np.random.default_rng([seed, zlib.crc32(key.encode())])
@@ -1034,33 +1074,8 @@ def run_pipeline():
         REPORT['fetch_S1'] = {'tensors': len(need)}; save_rpt()
         tensors = fetch_tensors(need, wm); print(f'[fetch] loaded {len(tensors)}', flush=True)
 
-        def _sl_rows(W, n): return np.asarray(W)[:n, ...]
-        def _sl_cols(W, n): return np.asarray(W)[..., :n]
-        def _gate_dense(b_k3, H_s, Dh):
-            b = f32(b_k3); bh = b[:H_s]
-            return np.repeat(bh[:, None, :], Dh, axis=1).reshape(H_s * Dh, -1), np.zeros(H_s * Dh, np.float32)
-        def _kda(layer, H_s, Dh):
-            p = f'language_model.model.layers.{layer}.self_attn'; Ps = H_s * Dh; T = tensors; o = {}
-            o['mixer/q_proj/kernel'] = _sl_rows(T[f'{p}.q_proj.weight'], Ps).T; o['mixer/k_proj/kernel'] = _sl_rows(T[f'{p}.k_proj.weight'], Ps).T
-            o['mixer/v_proj/kernel'] = _sl_rows(T[f'{p}.v_proj.weight'], Ps).T; o['mixer/o_proj/kernel'] = _sl_cols(T[f'{p}.o_proj.weight'], Ps)
-            o['mixer/out_gate/kernel'] = _sl_rows(T[f'{p}.g_proj.weight'], Ps).T
-            for n in 'qkv': o[f'mixer/{n}_conv_w'] = _sl_rows(T[f'{p}.{n}_conv1d.weight'].reshape(-1, 4), Ps)
-            eW, eb = _gate_dense(T[f'{p}.b_proj.weight'], H_s, Dh)
-            o['mixer/erase_gate/kernel'] = eW.T; o['mixer/write_gate/kernel'] = eW.T; o['mixer/erase_gate/bias'] = eb; o['mixer/write_gate/bias'] = eb
-            o['mixer/f_a_proj/kernel'] = f32(T[f'{p}.f_a_proj.weight']).T; o['mixer/f_b_proj/kernel'] = _sl_rows(T[f'{p}.f_b_proj.weight'], Ps)
-            A = f32(T[f'{p}.A_log']); o['mixer/decay_a'] = A[:H_s]
-            o['mixer/dt_bias'] = f32(T[f'{p}.dt_bias'])[:Ps]
-            o['mixer/o_norm/scale'] = f32(T[f'{p}.o_norm.weight'])
-            o['pre_sublayer_norm/scale'] = f32(T[f'language_model.model.layers.{layer}.input_layernorm.weight']); return o
-        def _mla(layer, H_s, Dh):
-            p = f'language_model.model.layers.{layer}.self_attn'; Ps = H_s * Dh; T = tensors; o = {}
-            o['mixer/q_a_proj/kernel'] = f32(T[f'{p}.q_a_proj.weight']).T; o['mixer/q_a_layernorm/scale'] = f32(T[f'{p}.q_a_layernorm.weight'])
-            o['mixer/q_b_proj/kernel'] = _sl_rows(T[f'{p}.q_b_proj.weight'], H_s * (Dh + base_cfg.qk_rope_head_dim)).T
-            o['mixer/g_proj/kernel'] = _sl_rows(T[f'{p}.g_proj.weight'], Ps).T
-            o['mixer/kv_a_proj_with_mqa/kernel'] = f32(T[f'{p}.kv_a_proj_with_mqa.weight']).T; o['mixer/kv_a_layernorm/scale'] = f32(T[f'{p}.kv_a_layernorm.weight'])
-            kb = f32(T[f'{p}.kv_b_proj.weight']).reshape(-1, 2 * Dh, base_cfg.kv_lora_rank)[:H_s].reshape(2 * Ps, base_cfg.kv_lora_rank)
-            o['mixer/kv_b_proj/kernel'] = kb.T; o['mixer/o_proj/kernel'] = _sl_cols(T[f'{p}.o_proj.weight'], Ps)
-            o['pre_sublayer_norm/scale'] = f32(T[f'language_model.model.layers.{layer}.input_layernorm.weight']); return o
+        def _kda(layer, H_s, Dh): return teacher_kda_leaves(tensors, layer, H_s, Dh)
+        def _mla(layer, H_s, Dh): return teacher_mla_leaves(tensors, layer, H_s, Dh, base_cfg.qk_rope_head_dim, base_cfg.kv_lora_rank)
 
         H_s, Dh = base_cfg.n_heads, base_cfg.d_head; patch = {}
         for L in range(base_cfg.n_layers):

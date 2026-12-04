@@ -280,4 +280,117 @@ lt = np.asarray(grown_model.apply({'params': unflatten_dict(nf, sep='/')}, probe
 check('v3_identity_at_growth_with_teacher_norm', float(np.abs(lt - lb_np).max()) < 1e-4, f'{float(np.abs(lt - lb_np).max()):.2e}')
 check('random_copy_keeps_unit_norm', np.allclose(np.asarray(st.transplant_params(h1, gflat, plan_t, 8, 4, {7: small}, copy_init='random')['block_2/pre_ffn_norm/scale'], np.float32), 1.0))
 
+# (xiii) whole-block parity: a fake teacher with K3 tensor names and (out, in) layouts goes through the real mapping
+# functions; the student block must equal the teacher sublayer formulas wired in the STUDENT topology (additive
+# residual, one FFN per block). Attention residuals / per-layer FFN / routed experts are not covered (audit D1, D3, D4).
+sig = lambda z: 1 / (1 + np.exp(-z))
+rmsn = lambda x, w, eps: w * x / np.sqrt((x * x).mean(-1, keepdims=True) + eps)
+PC = dataclasses.replace(BASE, d_model=12, num_blocks=1, n_layers=4, n_heads=2, d_head=4, q_lora_rank=10, kv_lora_rank=6,
+                         qk_rope_head_dim=4, d_ff=20, mla_positions=(3,), vocab=16)
+
+
+def fake_teacher(H, seed=21):
+    r = np.random.default_rng(seed); d, Dh, R, P = 12, 4, 4, H * 4; T = {}
+    put = lambda n, shape, s=0.35: T.__setitem__(n, r.normal(0, s, shape).astype(np.float32))
+    pos = lambda n, shape: T.__setitem__(n, r.uniform(0.05, 0.4, shape).astype(np.float32))
+    for L in range(4):
+        p = f'language_model.model.layers.{L}'; a = p + '.self_attn.'
+        pos(p + '.input_layernorm.weight', (d,))
+        if L < 3:
+            for n in 'qkv':
+                put(a + f'{n}_proj.weight', (P, d)); put(a + f'{n}_conv1d.weight', (P, 1, 4))
+            put(a + 'o_proj.weight', (d, P)); put(a + 'g_proj.weight', (P, d)); put(a + 'b_proj.weight', (H, d))
+            put(a + 'f_a_proj.weight', (128, d), 0.1); put(a + 'f_b_proj.weight', (P, 128), 0.1)
+            put(a + 'A_log', (H,)); put(a + 'dt_bias', (P,)); pos(a + 'o_norm.weight', (Dh,))
+        else:
+            put(a + 'q_a_proj.weight', (10, d)); pos(a + 'q_a_layernorm.weight', (10,)); put(a + 'q_b_proj.weight', (H * (Dh + R), 10))
+            put(a + 'kv_a_proj_with_mqa.weight', (6 + R, d)); pos(a + 'kv_a_layernorm.weight', (6,))
+            put(a + 'kv_b_proj.weight', (H * 2 * Dh, 6)); put(a + 'g_proj.weight', (P, d)); put(a + 'o_proj.weight', (d, P))
+    p = 'language_model.model.layers.1'
+    pos(p + '.post_attention_layernorm.weight', (d,))
+    for n, shape in (('gate_proj', (20, d)), ('up_proj', (20, d)), ('down_proj', (d, 20))):
+        put(p + f'.block_sparse_moe.shared_experts.{n}.weight', shape)
+    return T
+
+
+def teacher_kda(T, L, x, H, keep):
+    p = f'language_model.model.layers.{L}'; W = lambda n: np.asarray(T[f'{p}.self_attn.{n}'], np.float64)
+    h = rmsn(x, T[p + '.input_layernorm.weight'], 1e-5); B, S_, _ = x.shape; Dh = 4
+
+    def conv(n):                                            # ShortConvolution: depthwise causal Conv1d, no bias, silu
+        u = h @ W(f'{n}_proj.weight').T; pad = np.concatenate([np.zeros((B, 3, u.shape[-1])), u], 1)
+        y = sum(pad[:, j:j + S_] * W(f'{n}_conv1d.weight')[:, 0, j] for j in range(4))
+        return (y * sig(y)).reshape(B, S_, H, Dh)
+    q, k, v = conv('q'), conv('k'), conv('v')
+    q, k = (z / np.sqrt((z * z).sum(-1, keepdims=True) + 1e-12) for z in (q, k))
+    f = (h @ W('f_a_proj.weight').T @ W('f_b_proj.weight').T).reshape(B, S_, H, Dh) + W('dt_bias').reshape(H, Dh)
+    g = -5 * sig(np.exp(W('A_log'))[None, None, :, None] * f)
+    beta = sig(h @ W('b_proj.weight').T)
+    S = np.zeros((B, H, Dh, Dh)); o = np.zeros((B, S_, H, Dh))
+    for i in range(S_):
+        S = S * np.exp(g[:, i])[..., None]
+        S = S + np.einsum('bhk,bhv->bhkv', beta[:, i, :, None] * k[:, i], v[:, i] - np.einsum('bhk,bhkv->bhv', k[:, i], S))
+        o[:, i] = np.einsum('bhk,bhkv->bhv', q[:, i] * Dh ** -0.5, S)
+    gate = sig(h @ W('g_proj.weight').T).reshape(B, S_, H, Dh)
+    out = (rmsn(o, W('o_norm.weight'), 1e-5) * gate).reshape(B, S_, H * Dh)
+    return out[..., :keep * Dh] @ W('o_proj.weight')[:, :keep * Dh].T
+
+
+def teacher_mla(T, L, x, H, keep):
+    p = f'language_model.model.layers.{L}'; W = lambda n: np.asarray(T[f'{p}.self_attn.{n}'], np.float64)
+    h = rmsn(x, T[p + '.input_layernorm.weight'], 1e-5); B, S_, _ = x.shape; Dh = R = 4
+    q = (rmsn(h @ W('q_a_proj.weight').T, W('q_a_layernorm.weight'), 1e-6) @ W('q_b_proj.weight').T).reshape(B, S_, H, Dh + R)
+    c = h @ W('kv_a_proj_with_mqa.weight').T; kc, kr = c[..., :6], c[..., 6:]
+    kv = (rmsn(kc, W('kv_a_layernorm.weight'), 1e-6) @ W('kv_b_proj.weight').T).reshape(B, S_, H, 2 * Dh)
+    k = np.concatenate([kv[..., :Dh], np.repeat(kr[:, :, None, :], H, 2)], -1); v = kv[..., Dh:]     # no rotary embedding in K3 MLA
+    s = np.einsum('bqhd,bkhd->bhqk', q, k) * (Dh + R) ** -0.5
+    s = np.where(np.tril(np.ones((S_, S_), bool)), s, -np.inf); a = np.exp(s - s.max(-1, keepdims=True)); a /= a.sum(-1, keepdims=True)
+    o = np.einsum('bhqk,bkhd->bqhd', a, v).reshape(B, S_, H * Dh) * sig(h @ W('g_proj.weight').T)
+    return o[..., :keep * Dh] @ W('o_proj.weight')[:, :keep * Dh].T
+
+
+def teacher_block(T, x, H, keep):
+    for L in range(4):
+        x = x + (teacher_mla if L == 3 else teacher_kda)(T, L, x, H, keep)
+    p = 'language_model.model.layers.1'; W = lambda n: np.asarray(T[f'{p}.block_sparse_moe.shared_experts.{n}.weight'], np.float64)
+    h = rmsn(x, T[p + '.post_attention_layernorm.weight'], 1e-5)
+    a, u = h @ W('gate_proj').T, h @ W('up_proj').T
+    return x + (4 * np.tanh(a / 4) * sig(a) * 25 * np.tanh(u / 25)) @ W('down_proj').T
+
+
+def student_block(T, x, cfg):
+    block = st.DARBlock(cfg=cfg, block_idx=0, layer_idx_start=0)
+    hist = jnp.zeros((0,) + x.shape, jnp.float32); cs = jnp.zeros((x.shape[1], 2), jnp.float32)
+    init = flatten_dict(block.init(jax.random.PRNGKey(0), jnp.asarray(x), hist, cs, cs)['params'], sep='/')
+    leaves = {}
+    for L in range(4):
+        got = st.teacher_mla_leaves(T, L, 2, 4, 4, 6) if L == 3 else st.teacher_kda_leaves(T, L, 2, 4)
+        leaves.update({f'layer_{L}/{k}': val for k, val in got.items()})
+    for w, val in st.teacher_ffn(T, 1, cfg.rev).items():
+        leaves['pre_ffn_norm/scale' if w == 'pre_ffn_norm' else f'ffn/{w}/kernel'] = val
+    left = [k for k in init if k not in leaves and '/dar/' not in k and not k.endswith('_conv_b') and not (cfg.rev == 'v2' and k == 'pre_ffn_norm/scale')]
+    assert not left and set(leaves) <= set(init), (left[:5], sorted(set(leaves) - set(init))[:5])
+    for k, val in leaves.items():
+        assert np.shape(val) == init[k].shape, (k, np.shape(val), init[k].shape)       # no implicit transposes or tiling
+    params = {k: np.asarray(leaves.get(k, init[k]), np.float32) for k in init}
+    return np.asarray(block.apply({'params': unflatten_dict(params, sep='/')}, jnp.asarray(x), hist, cs, cs)[0], np.float64)
+
+
+old_bf = dict(st.BF)
+st.BF.update(dtype=jnp.float32, param_dtype=jnp.float32)
+try:
+    xb = np.random.default_rng(31).normal(size=(2, 11, 12)).astype(np.float32)
+    for H, label in ((2, 'same_heads'), (3, 'sliced_heads')):
+        T = fake_teacher(H)
+        want = teacher_block(T, xb.astype(np.float64), H, 2) - xb
+        got = student_block(T, xb, PC) - xb
+        err = float(np.abs(got - want).max() / np.abs(want).max())
+        check(f'v3_block_parity_{label}', err < 2e-4, f'relative max error {err:.2e}')
+    T = fake_teacher(2)
+    want = teacher_block(T, xb.astype(np.float64), 2, 2) - xb
+    err_v2 = float(np.abs(student_block(T, xb, dataclasses.replace(PC, rev='v2')) - xb - want).max() / np.abs(want).max())
+    check('parity_test_detects_v2_differences', err_v2 > 2e-2, f'v2 relative max error {err_v2:.2e}')
+finally:
+    st.BF.clear(); st.BF.update(old_bf)
+
 print(f'ALL {len(results)} STAGED-MODEL CHECKS PASS')
