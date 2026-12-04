@@ -2,8 +2,8 @@
 
 Runs under a plain Colab Python with stdlib only: creates an isolated venv
 (bootstrap without ensurepip), installs pinned dependencies, executes
-experiment.py once per selected phase and keeps the results archive refreshed
-every 60 seconds. Adapted from the reviewed single-run flow of the historical
+experiment.py once per selected phase and keeps a text-only results archive refreshed
+(at least 60 seconds apart); checkpoints enter only the final archive. Adapted from the reviewed single-run flow of the historical
 notebooks (KAGGLE_PROTOCOL.md forbids re-submitting those embedded-payload
 versions; this file is the readable replacement).
 """
@@ -87,13 +87,25 @@ ZIP = RUN.with_suffix('.zip')
 lock = threading.Lock()
 
 
-def snapshot():
+# INC-007: rewriting every checkpoint into the ZIP on each periodic snapshot consumed the E017 session. Periodic
+# snapshots carry text files only; checkpoints enter the final ZIP once, and only while their total stays under the cap.
+FINAL_NPZ_MAX_MB = float(((ARMS_SPEC or {}).get('archive') or {}).get('final_npz_max_mb', 2048))
+ARCHIVE_SECONDS = [0.0]                                    # duration of the latest snapshot
+
+
+def snapshot(final=False):
     with lock:
+        t_start = time.time()
+        npz = [p for p in RUN.rglob('*.npz') if p.is_file()]
+        npz_bytes = sum(p.stat().st_size for p in npz)
+        with_npz = final and npz_bytes <= FINAL_NPZ_MAX_MB * 2 ** 20
         entries = {}
         temp = ZIP.with_suffix('.tmp')
         with zipfile.ZipFile(temp, 'w', compression=zipfile.ZIP_STORED) as z:
             for p in sorted(RUN.rglob('*')):
                 if not p.is_file() or p.suffix not in {'.json', '.jsonl', '.log', '.npz', '.py'}:
+                    continue
+                if p.suffix == '.npz' and not with_npz:
                     continue
                 rel = p.relative_to(RUN).as_posix()
                 # Read each file once: checksum covers exactly the bytes put in the ZIP.
@@ -108,6 +120,8 @@ def snapshot():
                     entries[rel] = {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
                     z.writestr(rel, data)
             z.writestr('manifest.json', json.dumps({'run': RUN.name, 'repo_sha': args.repo_sha,
+                                                    'final': final, 'checkpoints_included': with_npz,
+                                                    'checkpoint_files': len(npz), 'checkpoint_bytes': npz_bytes,
                                                     'k3_revision': args.k3_revision, 'files': entries}, indent=2))
         os.replace(temp, ZIP)
         sha = hashlib.sha256()
@@ -123,6 +137,10 @@ def snapshot():
                 shutil.copyfile(ZIP.with_suffix('.zip.sha256'), DRIVE / (ZIP.name + '.sha256'))
             except Exception as e:
                 print('[Drive archive copy failed]', type(e).__name__, '; local ZIP is preserved')
+        ARCHIVE_SECONDS[0] = time.time() - t_start
+        with (RUN / 'archive_log.jsonl').open('a', encoding='utf-8') as log:
+            log.write(json.dumps({'t': round(t_start, 1), 'seconds': round(ARCHIVE_SECONDS[0], 3), 'zip_bytes': ZIP.stat().st_size,
+                                  'final': final, 'checkpoints_included': with_npz, 'checkpoint_bytes': npz_bytes}) + '\n')
         return digest
 
 
@@ -154,7 +172,7 @@ archive_errors = []
 
 
 def periodic():
-    while not stop.wait(60):
+    while not stop.wait(max(60.0, 20.0 * ARCHIVE_SECONDS[0])):     # archiving stays under ~5% of wall clock
         try:
             snapshot()
         except Exception as e:
@@ -344,7 +362,7 @@ except BaseException as exc:
     record_failure(exc)
 finally:
     MONITOR.stop(); stop.set(); thread.join(timeout=10)
-    digest = snapshot()
+    digest = snapshot(final=True)
     print('\nRESULT ZIP:', ZIP, '\nSHA256:', digest)
     if DRIVE:
         print('DRIVE:', DRIVE / ZIP.name)

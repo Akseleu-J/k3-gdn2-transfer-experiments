@@ -681,6 +681,13 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
     return tr, op, rep
 
 
+def ffn_norm_rms(tr, fr):
+    """RMS of every block's pre_ffn_norm scale (the FFN input scale; teacher values are ~0.01-0.13)."""
+    flat = flatten_dict(merge(tr, fr), sep='/')
+    return {k.split('/')[0]: float(np.sqrt(np.mean(np.asarray(jax.device_get(v), np.float64) ** 2)))
+            for k, v in sorted(flat.items()) if k.endswith('/pre_ffn_norm/scale')}
+
+
 def save_trainable(tag, tr):
     flat = {k: np.asarray(v) for k, v in flatten_dict(jax.device_get(tr), sep='/').items()}
     skipped = []
@@ -1123,6 +1130,7 @@ def run_pipeline():
         return value
 
     ce0 = eval_ce(base_model, tr1, fr1, val_ids)
+    REPORT['ffn_norm_rms'] = {'init': ffn_norm_rms(tr1, fr1)}
     uni_ce = unigram_ce(train_ids, val_ids, base_cfg.vocab)
     threshold = min(math.log(base_cfg.vocab), uni_ce)
     REPORT['S1_reference'] = {'ce0_val': ce0, 'ce0_detail': REPORT['eval_last'], 'unigram_ce_val': uni_ce, 'stop_threshold': threshold,
@@ -1139,6 +1147,7 @@ def run_pipeline():
                                extra={'ce0_val': ce0}, eval_fn=lambda t: eval_ce(base_model, t, fr1, val_ids))
     if S1_STEPS: save_trainable('S1_base', tr1)
     chk('S1', 'completed', rep1['status'] in ('COMPLETED', 'STOPPED_TIME_BUDGET'), f"{rep1['status']} ce={rep1.get('last', {}).get('ce')}")
+    REPORT['ffn_norm_rms']['after_S1'] = ffn_norm_rms(tr1, fr1)
     REPORT['stages']['S1_base']['ce_val_end'] = eval_ce(base_model, tr1, fr1, val_ids); save_rpt()
 
     if TARGET == N_BASE:   # compute-matched control arm: no growth, S1 only

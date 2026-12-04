@@ -166,13 +166,22 @@ jobs:
         run: |
           python - <<'PY'
           import json, re
-          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json', 'arms/2026-12-01_e016_ops.json', 'arms/2026-12-02_e017_v2.json'):
+          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json', 'arms/2026-12-01_e016_ops.json', 'arms/2026-12-02_e017_v2.json', 'arms/2026-12-04_e018_transfer.json'):
               spec = json.load(open(path))
               assert all(re.fullmatch(r'[A-Za-z0-9_-]+', a['name']) for a in spec['arms'])
               assert all(k.startswith('K3_') for a in spec['arms'] for k in a['env'])
               total = sum(a['timeout_sec'] for a in spec['arms'])
               assert total <= 8 * 3600 or 8 * 3600 < spec['total_budget_sec'] <= 30744 and max(a['timeout_sec'] for a in spec['arms']) < spec['total_budget_sec'], total
               print(path, [a['name'] for a in spec['arms']], 'total timeout h', round(total / 3600, 2))
+          e18 = json.load(open('arms/2026-12-04_e018_transfer.json'))
+          n18 = [a['name'] for a in e18['arms']]
+          assert len(n18) == len(set(n18)) == 19
+          assert len({(a['env']['K3_BATCH'], a['env']['K3_S1_STEPS'], a['env']['K3_TRAIN_BYTES'], a['env']['K3_STEP_DIAG']) for a in e18['arms']}) == 1
+          pair = {a['name']: dict(a['env']) for a in e18['arms']}
+          for s in (0, 1, 2):
+              for shape in ('d16', 'c8'):
+                  x, y = dict(pair[f'{shape}_v3_s{s}']), dict(pair[f'{shape}_v2_s{s}'])
+                  assert x.pop('K3_STUDENT_REV') == 'v3' and y.pop('K3_STUDENT_REV') == 'v2' and x == y, (shape, s)
           v2 = json.load(open('arms/2026-12-02_e017_v2.json'))
           names = [a['name'] for a in v2['arms']]
           assert len(names) == len(set(names)), 'duplicate arm names'
@@ -213,6 +222,16 @@ jobs:
           rep = json.load(open(run + '/artifacts/lmhead_budget/report.json'))
           assert rep['stages']['S3_warmup']['status'] == 'STOPPED_TIME_BUDGET', rep['stages']['S3_warmup']['status']
           assert rep['hbm_start'] is not None and 'S2_diag' in rep
+          # INC-007: periodic snapshots never carry checkpoints; the final one does, once
+          import zipfile
+          log = [json.loads(l) for l in open(run + '/archive_log.jsonl')]
+          assert len(log) > 3 and not any(e['checkpoints_included'] for e in log if not e['final']), log[:3]
+          assert [e['final'] for e in log].count(True) == 1 and log[-1]['final'] and log[-1]['checkpoint_bytes'] > 0 and log[-1]['checkpoints_included'], log[-1]
+          z = zipfile.ZipFile(run + '.zip')
+          assert any(n.endswith('.npz') for n in z.namelist()), 'final archive lost the checkpoints'
+          assert max(e['seconds'] for e in log) < 60
+          r = json.load(open(run + '/artifacts/ok_control/report.json'))
+          assert set(r['ffn_norm_rms']) == {'init', 'after_S1'} and r['ffn_norm_rms']['init'], r.get('ffn_norm_rms')
           PY
       - name: Publish failure tail as annotation
         if: failure()
