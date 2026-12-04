@@ -31,6 +31,18 @@ import torch
 import staged_transfer as st
 
 
+from triton.runtime.autotuner import Autotuner
+
+
+def first_config(self, tuning_key, configs, bench_fn):
+    """The interpreter has nothing to time or cache: autotuning picks the first candidate (all candidates compute the same)."""
+    self.cache[tuning_key] = configs[0]
+    return True
+
+
+Autotuner.check_disk_cache = first_config
+
+
 def bare(name, path):
     """A package without running its __init__: only the submodules the teacher needs get imported."""
     module = types.ModuleType(name); module.__path__ = [str(path)]; sys.modules[name] = module
