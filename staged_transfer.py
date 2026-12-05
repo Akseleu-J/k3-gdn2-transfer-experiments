@@ -39,6 +39,8 @@ S1_STEPS = int(os.environ.get('K3_S1_STEPS', 8 if RUN == 'smoke' else 300))
 S3_STEPS = int(os.environ.get('K3_S3_STEPS', 8 if RUN == 'smoke' else 600))
 S4_STEPS = int(os.environ.get('K3_S4_STEPS', 0))
 WARMUP_STEPS = int(os.environ.get('K3_WARMUP_STEPS', 0))   # linear LR ramp at every optimizer start (0 = constant, E007-E018)
+# S1 gradual unfreezing (STAGE_PROTOCOL P3): first steps of teacher norms, output projections, rest; empty = off
+UNFREEZE_AT = [int(x) for x in os.environ.get('K3_UNFREEZE_AT', '').split(',') if x.strip()]
 LAMBDA_ORTH = float(os.environ.get('K3_LAMBDA_ORTH', 1e-2))
 CKA_TOKENS = int(os.environ.get('K3_CKA_TOKENS', 512))
 N_BASE = int(os.environ.get('K3_N_BASE', 8))
@@ -138,7 +140,8 @@ def reshard_host(tree):
 REPORT['env'] = {'python': sys.version, 'jax': jax.__version__, 'backend': jax.default_backend(),
                  'devices': [str(x) for x in devices], 'run': RUN, 'stages': {'S1': S1_STEPS, 'S3': S3_STEPS, 'S4': S4_STEPS},
                  'lambda_orth': LAMBDA_ORTH, 'cka_tokens': CKA_TOKENS, 'n_base': N_BASE, 'target': TARGET,
-                 'seq': SEQ, 'batch': BATCH, 'seed': SEED, 'student_rev': STUDENT_REV, 'warmup_steps': WARMUP_STEPS}
+                 'seq': SEQ, 'batch': BATCH, 'seed': SEED, 'student_rev': STUDENT_REV, 'warmup_steps': WARMUP_STEPS,
+                 'unfreeze_at': UNFREEZE_AT}
 REPORT['packages'] = {k: importlib.metadata.version(k) for k in ['jax', 'jaxlib', 'flax', 'optax', 'numpy', 'ml_dtypes', 'requests']}
 save_rpt()
 HF_TOKEN = os.environ.get('HF_TOKEN')
@@ -358,6 +361,7 @@ class StudentLM(nn.Module):
 
 
 # ----------------------------- report/optimizer helpers -----------------------------
+import typing
 import optax
 from flax.traverse_util import flatten_dict, unflatten_dict
 import jax.tree_util as jtu
@@ -397,12 +401,71 @@ def lr_schedule(warmup):
     return optax.linear_schedule(BASE_LR / warmup, BASE_LR, max(warmup - 1, 1))     # holds BASE_LR afterwards
 
 
-def make_tx(tr, warmup=None):
+def make_tx(tr, warmup=None, unfreeze=None):
     """clip + AdamW with decoupled weight decay only on >=2D matrices (audit M6):
-    gates, norm scales, DAR scalars and biases are never decayed."""
+    gates, norm scales, DAR scalars and biases are never decayed.
+    With `unfreeze` (first steps of the norm, output-projection and remaining groups) the teacher weights
+    in `tr` are released group by group (make_unfreeze_tx)."""
+    warm = WARMUP_STEPS if warmup is None else warmup
+    if unfreeze:
+        return make_unfreeze_tx(tr, unfreeze, warm)
     mask2d = jax.tree.map(lambda v: bool(np.ndim(v) >= 2), tr)
     return optax.chain(optax.clip_by_global_norm(1.0),
-                       optax.adamw(lr_schedule(WARMUP_STEPS if warmup is None else warmup), weight_decay=0.01, mask=mask2d))
+                       optax.adamw(lr_schedule(warm), weight_decay=0.01, mask=mask2d))
+
+
+UNFREEZE_GROUPS = ('new', 'norm', 'out', 'rest')
+NORM_PAT = re.compile(r'(pre_sublayer_norm|o_norm|q_a_layernorm|kv_a_layernorm|final_norm)/scale$')
+OUT_PAT = re.compile(r'/mixer/o_proj/kernel$|/ffn/down_proj/kernel$')
+
+
+def unfreeze_group(key):
+    """STAGE_PROTOCOL P2/P3: own components, then teacher norms, teacher output projections, the rest."""
+    if NEW_PAT.search(key): return 'new'
+    if NORM_PAT.search(key): return 'norm'
+    if OUT_PAT.search(key): return 'out'
+    return 'rest'
+
+
+class UnfreezeState(typing.NamedTuple):
+    count: typing.Any
+    inner: typing.Any
+
+
+def make_unfreeze_tx(tr, starts, warmup):
+    """One program for all phases. Before its first step a group is exactly frozen: zero gradient (so it does not
+    enter the clipping norm), zero update, optimizer state untouched. From its first step it behaves like a fresh
+    AdamW with its own warm-up ramp."""
+    starts = [int(x) for x in starts]
+    assert len(starts) == 3 and 1 < starts[0] < starts[1] < starts[2], f'unfreeze steps must be 3 increasing numbers above 1: {starts}'
+    first = dict(zip(UNFREEZE_GROUPS, [1] + starts))
+    group = {k: unfreeze_group(k) for k in flatten_dict(tr, sep='/')}
+    present = [g for g in UNFREEZE_GROUPS if g in group.values()]
+    clip = optax.clip_by_global_norm(1.0)
+    inner = {g: optax.adamw(lr_schedule(warmup), weight_decay=0.01, mask=lambda p: {k: bool(np.ndim(v) >= 2) for k, v in p.items()})
+             for g in present}
+
+    def part(flat, g):
+        return {k: v for k, v in flat.items() if group[k] == g}
+
+    def init(params):
+        flat = flatten_dict(params, sep='/')
+        return UnfreezeState(jnp.zeros((), jnp.int32), {g: inner[g].init(part(flat, g)) for g in present})
+
+    def update(grads, state, params):
+        step = state.count + 1
+        gf, pf = flatten_dict(grads, sep='/'), flatten_dict(params, sep='/')
+        gf = {k: jnp.where(step >= first[group[k]], v, jnp.zeros_like(v)) for k, v in gf.items()}
+        gf, _ = clip.update(gf, clip.init(gf))
+        updates, new_inner = {}, {}
+        for g in present:
+            active = step >= first[g]
+            u, s = inner[g].update(part(gf, g), state.inner[g], part(pf, g))
+            updates.update({k: jnp.where(active, v, jnp.zeros_like(v)) for k, v in u.items()})
+            new_inner[g] = jax.tree.map(lambda n, o: jnp.where(active, n, o), s, state.inner[g])
+        return unflatten_dict(updates, sep='/'), UnfreezeState(step, new_inner)
+
+    return optax.GradientTransformation(init, update)
 
 
 def sample(ids, key, bs, seq):
@@ -616,7 +679,8 @@ def run_probe_matrix(model, tr, fr, tx, op, batch):
     return rows
 
 
-def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, collect_gram, extra=None, eval_fn=None, probe=None):
+def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, collect_gram, extra=None, eval_fn=None, probe=None,
+              eval_at=()):
     """Shared training loop; returns (tr, final_op, report_dict). Optional periodic
     held-out CE (eval_fn, every EVAL_EVERY steps) and a graceful wall-clock budget."""
     rep = {'steps_planned': steps}; t0 = time.monotonic(); last = {}; stopped = False
@@ -653,7 +717,7 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
                 REPORT['program_fallback'] = rep['program_fallback']; save_rpt()
                 print('[program fallback] rejected step', step, '-> retrying with barriers;', json.dumps(found.get('summary', found), default=str)[:1500], flush=True)
                 row, primal = execute(step, batch)
-            if eval_fn is not None and EVAL_EVERY and (step % EVAL_EVERY == 0 or step == steps):
+            if eval_fn is not None and (step in eval_at or (EVAL_EVERY and (step % EVAL_EVERY == 0 or step == steps))):
                 row['ce_val'] = eval_fn(tr)
             slim = {k: v for k, v in row.items() if not k.endswith('_gram')}
             rep.setdefault('metrics', []).append(slim)
@@ -1133,14 +1197,24 @@ def run_pipeline():
     params_base = jax.device_put(params_host, sharded_like(base_abstract))
     pflat = flatten_dict(params_base, sep='/')
     assert all(0 <= b < base_cfg.num_blocks for b in S1_TRAIN_BLOCKS), 'K3_S1_TRAIN_BLOCKS out of range'
+    if UNFREEZE_AT:
+        assert S1_TRAIN_BLOCKS, 'K3_UNFREEZE_AT needs K3_S1_TRAIN_BLOCKS (the blocks whose teacher weights are released)'
+        assert UNFREEZE_AT[-1] <= S1_STEPS, 'K3_UNFREEZE_AT lies beyond K3_S1_STEPS'
     mask1 = trainable_mask(pflat, 'blocks' if S1_TRAIN_BLOCKS else 'new', S1_TRAIN_BLOCKS,
-                           extra_prefixes=('lm_head/',) if S1_TRAINABLE == 'new_lm_head' else ())
+                           extra_prefixes=(('lm_head/',) if S1_TRAINABLE == 'new_lm_head' else ()) + (('final_norm/',) if UNFREEZE_AT else ()))
+    if UNFREEZE_AT:
+        assert S1_TRAINABLE == 'new', 'K3_UNFREEZE_AT keeps embeddings and lm_head frozen'
+        counts = {g: 0 for g in UNFREEZE_GROUPS}
+        for k in pflat:
+            if mask1[k]: counts[unfreeze_group(k)] += int(np.prod(pflat[k].shape))
+        REPORT['unfreeze'] = {'blocks': S1_TRAIN_BLOCKS, 'first_step': dict(zip(UNFREEZE_GROUPS, [1] + UNFREEZE_AT)),
+                              'parameters': counts, 'ramp_steps': WARMUP_STEPS, 'frozen': ['embed', 'lm_head']}
     REPORT['flops'] = {'measurement': 'M-009.v1', 'S1_base': flops_report(base_cfg, base_abstract)['total']}
     tr1 = reshard_host(to_master(unflatten_dict({k: pflat[k] for k in pflat if mask1[k]}, sep='/')))
     fr1 = reshard_host(unflatten_dict({k: pflat[k] for k in pflat if not mask1[k]}, sep='/'))
     del params_base, pflat, params_host
     gc.collect()
-    tx1 = make_tx(tr1); op1 = tx1.init(tr1)
+    tx1 = make_tx(tr1, unfreeze=UNFREEZE_AT); op1 = tx1.init(tr1)
     if BENCH:
         if BENCH_CKA:
             assert N_BASE >= 16, 'K3_BENCH_CKA needs the 16-layer configuration'
@@ -1171,7 +1245,8 @@ def run_pipeline():
         REPORT['S1_reference']['gate_bypass_note'] = 'preregistered diagnostic arm A+B (AUDIT_RUNS_2026-11-21); no quality claim from this run'
         save_rpt(); print('[gate] CE(0) stop bypassed by preregistered diagnostic flag; no quality claim', flush=True)
     tr1, op1, rep1 = run_stage('S1', base_model, tr1, fr1, tx1, op1, S1_STEPS, train_ids, 'S1_base', 1, collect_gram=False,
-                               extra={'ce0_val': ce0}, eval_fn=lambda t: eval_ce(base_model, t, fr1, val_ids))
+                               extra={'ce0_val': ce0}, eval_fn=lambda t: eval_ce(base_model, t, fr1, val_ids),
+                               eval_at=[x - 1 for x in UNFREEZE_AT])   # held-out CE just before each group is released
     if S1_STEPS: save_trainable('S1_base', tr1)
     chk('S1', 'completed', rep1['status'] in ('COMPLETED', 'STOPPED_TIME_BUDGET'), f"{rep1['status']} ce={rep1.get('last', {}).get('ce')}")
     REPORT['ffn_norm_rms']['after_S1'] = ffn_norm_rms(tr1, fr1)

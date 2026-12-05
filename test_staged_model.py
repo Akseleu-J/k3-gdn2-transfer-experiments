@@ -124,6 +124,42 @@ def first_step(warm):
 ratio = first_step(100) / first_step(0)
 check('warmup_scales_first_update', abs(ratio - 0.01) < 1e-4, f'first update ratio {ratio:.5f}')
 
+# (ii-c) gradual unfreezing (STAGE_PROTOCOL P2/P3): frozen groups are exactly frozen, a released group starts fresh
+from staged_transfer import unfreeze_group
+tree = {'block_0': {'layer_0': {'mixer': {'erase_gate': {'kernel': jnp.ones((3, 3))}, 'o_norm': {'scale': jnp.ones((3,))},
+                                          'o_proj': {'kernel': jnp.ones((3, 3))}, 'q_proj': {'kernel': jnp.ones((3, 3))}}}}}
+leaf = lambda t, name: np.asarray(t['block_0']['layer_0']['mixer'][name]['scale' if name == 'o_norm' else 'kernel'])
+names = ('erase_gate', 'o_norm', 'o_proj', 'q_proj')
+check('unfreeze_groups', [unfreeze_group(k) for k in ('block_0/layer_0/mixer/erase_gate/kernel', 'block_0/layer_0/mixer/o_norm/scale',
+      'block_0/layer_0/mixer/o_proj/kernel', 'block_0/ffn/down_proj/kernel', 'block_0/layer_0/mixer/q_proj/kernel',
+      'block_0/pre_ffn_norm/scale', 'final_norm/scale')] == ['new', 'norm', 'out', 'out', 'rest', 'new', 'norm'])
+def grads_at(i):
+    return jax.tree.map(lambda v: jnp.full(v.shape, 0.01 * (1 + 0.3 * i), jnp.float32), tree)
+def trajectory(tx, steps):
+    p, st, out = tree, tx.init(tree), []
+    upd = jax.jit(tx.update)
+    for i in range(steps):
+        u, st = upd(grads_at(i), st, p); p = optax.apply_updates(p, u); out.append((u, p, st))
+    return out
+run = trajectory(make_tx(tree, warmup=2, unfreeze=[3, 5, 7]), 8)
+first_step_of = dict(zip(names, (1, 3, 5, 7)))
+for name in names:
+    k = first_step_of[name]
+    moved = [bool(np.any(leaf(u, name) != 0)) for u, _, _ in run]
+    check(f'unfreeze_{name}_released_at_step_{k}', moved == [i + 1 >= k for i in range(8)]
+          and all(np.array_equal(leaf(run[i][1], name), leaf(tree, name)) for i in range(k - 1)), str(moved))
+fresh = make_tx(tree, warmup=2); fs = fresh.init(tree)
+u_ref, _ = fresh.update(jax.tree.map(lambda v: v * 0 + 0.01 * (1 + 0.3 * 6), tree), fs, run[5][1])
+check('released_group_is_a_fresh_adamw_with_ramp', np.allclose(leaf(run[6][0], 'q_proj'), leaf(u_ref, 'q_proj'), rtol=1e-5, atol=0),
+      f"{leaf(run[6][0], 'q_proj')[0, 0]:.6e} vs {leaf(u_ref, 'q_proj')[0, 0]:.6e}")
+only_new = {'block_0': {'layer_0': {'mixer': {'erase_gate': tree['block_0']['layer_0']['mixer']['erase_gate']}}}}
+big = lambda v: v * 0 + 100.0                                         # frozen groups with huge gradients must not change clipping
+tx_u = make_tx(tree, warmup=0, unfreeze=[3, 5, 7]); tx_n = make_tx(only_new, warmup=0)
+g_mix = jax.tree.map(big, tree); g_mix['block_0']['layer_0']['mixer']['erase_gate'] = {'kernel': jnp.full((3, 3), 0.01)}
+u_a, _ = tx_u.update(g_mix, tx_u.init(tree), tree)
+u_b, _ = tx_n.update({'block_0': {'layer_0': {'mixer': {'erase_gate': g_mix['block_0']['layer_0']['mixer']['erase_gate']}}}}, tx_n.init(only_new), only_new)
+check('frozen_groups_do_not_enter_clipping', np.allclose(leaf(u_a, 'erase_gate'), leaf(u_b, 'erase_gate'), rtol=1e-6, atol=0))
+
 # (iv) A+B arm: lm_head-trainable mask (audit run 2 follow-up)
 mask_default = trainable_mask(flat_grown, 'new', [])
 mask_lm = trainable_mask(flat_grown, 'new', [], extra_prefixes=('lm_head/',))

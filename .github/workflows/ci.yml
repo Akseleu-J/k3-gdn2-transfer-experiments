@@ -178,6 +178,28 @@ jobs:
           for k in ('S1_base', 'S3_warmup'):
               assert r['stages'][k]['steps_done'] == 3 and all(m['accepted'] for m in r['stages'][k]['metrics']), r['stages'][k]
           PY
+      - name: Gradual unfreezing, then growth (research/STAGE_PROTOCOL.md P2-P5)
+        env:
+          K3_STAGED_RUN: smoke
+          K3_S1_STEPS: 5
+          K3_S3_STEPS: 3
+          K3_SEQ: 16
+          K3_BATCH: 2
+          K3_WARMUP_STEPS: 2
+          K3_S1_TRAIN_BLOCKS: '0,1'
+          K3_UNFREEZE_AT: '2,3,4'
+          K3_ARTIFACTS: .qa_unfreeze
+        run: |
+          python staged_transfer.py
+          python - <<'PY'
+          import json
+          r = json.load(open('.qa_unfreeze/report.json'))
+          assert r['status'] == 'COMPLETED' and r['env']['unfreeze_at'] == [2, 3, 4], (r['status'], r['env'])
+          assert all(v > 0 for v in r['unfreeze']['parameters'].values()), r['unfreeze']
+          m = r['stages']['S1_base']['metrics']
+          assert len(m) == 5 and all(x['accepted'] for x in m) and all('ce_val' in m[i] for i in (0, 1, 2, 4)), m
+          assert r['stages']['S3_warmup']['status'] == 'COMPLETED'
+          PY
       - name: Driver CLI sanity
         run: python colab_run.py --help > /dev/null
       - name: Package arms file is valid (names, K3_* env only, timeouts within 8 h)
@@ -205,12 +227,15 @@ jobs:
           assert len(n19) == len(set(n19)) == 18 and all(re.fullmatch(r'[A-Za-z0-9_-]+', n) for n in n19)
           assert all(k.startswith('K3_') for a in e19['arms'] for k in a['env'])
           assert e19['total_budget_sec'] == 28800 and max(a['timeout_sec'] for a in e19['arms']) < 28800
-          same = ('K3_BATCH', 'K3_EVAL_WINDOWS', 'K3_TRAIN_BYTES', 'K3_STEP_DIAG', 'K3_STUDENT_REV', 'K3_WARMUP_STEPS')
+          same = ('K3_BATCH', 'K3_EVAL_WINDOWS', 'K3_TRAIN_BYTES', 'K3_STEP_DIAG', 'K3_STUDENT_REV', 'K3_WARMUP_STEPS', 'K3_UNFREEZE_AT')
           assert len({tuple(a['env'][k] for k in same) for a in e19['arms']}) == 1
           arm = {a['name']: dict(a['env']) for a in e19['arms']}
           for s in (0, 1, 2):
               x, y = dict(arm[f'staged_s{s}']), dict(arm[f'randcopy_s{s}'])
               assert y.pop('K3_COPY_INIT') == 'random' and x == y, s
+          for n, e in arm.items():
+              assert e['K3_S1_TRAIN_BLOCKS'] == ('2,3' if n.startswith('direct16') else '0,1'), n
+              assert int(e['K3_UNFREEZE_AT'].split(',')[-1]) + e['K3_WARMUP_STEPS'] - 1 <= e['K3_S1_STEPS'], n
           pre = e19['preregistration']
           assert all(pre[k] for k in ('primary_metric', 'claim_rule', 'stop', 'stage_protocol', 'limitations'))
           fl = {8: pre['budget']['flops_per_token_8L'], 16: pre['budget']['flops_per_token_16L']}
