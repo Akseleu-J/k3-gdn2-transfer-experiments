@@ -38,6 +38,7 @@ NAN_AT = int(os.environ.get('K3_TEST_NAN_AT', 0)) if RUN == 'smoke' else 0   # t
 S1_STEPS = int(os.environ.get('K3_S1_STEPS', 8 if RUN == 'smoke' else 300))
 S3_STEPS = int(os.environ.get('K3_S3_STEPS', 8 if RUN == 'smoke' else 600))
 S4_STEPS = int(os.environ.get('K3_S4_STEPS', 0))
+WARMUP_STEPS = int(os.environ.get('K3_WARMUP_STEPS', 0))   # linear LR ramp at every optimizer start (0 = constant, E007-E018)
 LAMBDA_ORTH = float(os.environ.get('K3_LAMBDA_ORTH', 1e-2))
 CKA_TOKENS = int(os.environ.get('K3_CKA_TOKENS', 512))
 N_BASE = int(os.environ.get('K3_N_BASE', 8))
@@ -137,7 +138,7 @@ def reshard_host(tree):
 REPORT['env'] = {'python': sys.version, 'jax': jax.__version__, 'backend': jax.default_backend(),
                  'devices': [str(x) for x in devices], 'run': RUN, 'stages': {'S1': S1_STEPS, 'S3': S3_STEPS, 'S4': S4_STEPS},
                  'lambda_orth': LAMBDA_ORTH, 'cka_tokens': CKA_TOKENS, 'n_base': N_BASE, 'target': TARGET,
-                 'seq': SEQ, 'batch': BATCH, 'seed': SEED, 'student_rev': STUDENT_REV}
+                 'seq': SEQ, 'batch': BATCH, 'seed': SEED, 'student_rev': STUDENT_REV, 'warmup_steps': WARMUP_STEPS}
 REPORT['packages'] = {k: importlib.metadata.version(k) for k in ['jax', 'jaxlib', 'flax', 'optax', 'numpy', 'ml_dtypes', 'requests']}
 save_rpt()
 HF_TOKEN = os.environ.get('HF_TOKEN')
@@ -385,12 +386,23 @@ def to_master(tr):
     return jax.tree.map(lambda v: jnp.asarray(v, jnp.float32) if jnp.issubdtype(jnp.asarray(v).dtype, jnp.floating) else v, tr)
 
 
-def make_tx(tr):
+BASE_LR = 1e-4
+
+
+def lr_schedule(warmup):
+    """Constant 1e-4, or a linear ramp 1e-4/warmup -> 1e-4 over `warmup` steps (research/STAGE_PROTOCOL.md P2, P5).
+    The count lives in the optimizer state, so a fresh state (growth) starts the ramp again."""
+    if warmup <= 0:
+        return BASE_LR
+    return optax.linear_schedule(BASE_LR / warmup, BASE_LR, max(warmup - 1, 1))     # holds BASE_LR afterwards
+
+
+def make_tx(tr, warmup=None):
     """clip + AdamW with decoupled weight decay only on >=2D matrices (audit M6):
     gates, norm scales, DAR scalars and biases are never decayed."""
     mask2d = jax.tree.map(lambda v: bool(np.ndim(v) >= 2), tr)
     return optax.chain(optax.clip_by_global_norm(1.0),
-                       optax.adamw(1e-4, weight_decay=0.01, mask=mask2d))
+                       optax.adamw(lr_schedule(WARMUP_STEPS if warmup is None else warmup), weight_decay=0.01, mask=mask2d))
 
 
 def sample(ids, key, bs, seq):

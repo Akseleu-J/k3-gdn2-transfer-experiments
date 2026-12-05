@@ -1,0 +1,498 @@
+{
+  "package": "E019: staged growth against direct transfer, no growth and random copies on student v3 with LR warm-up; TPU v5e-8, driver budget 8 h",
+  "total_budget_sec": 28800,
+  "archive": {
+    "final_npz_max_mb": 512
+  },
+  "memory_guard": {
+    "sample_sec": 15,
+    "host_used_reset_pct": 40,
+    "host_used_kill_pct": 95,
+    "kill_samples": 3,
+    "disk_used_reset_pct": 85,
+    "hbm_dirty_frac": 0.1,
+    "max_resets": 3,
+    "settle_sec": 15
+  },
+  "preregistration": {
+    "design": "Short regime, 3 seeds: staged (300 steps on 8 layers + 900 grown to 16), direct16 (1089), control8 (1731), randcopy (staged with random-init copies). Long regime, 2 seeds: staged (600+3600), direct16 (3977), control8 (6326). Global batch 8 x 128 tokens.",
+    "primary_metric": "M-001.v2 held-out CE at the end of the arm",
+    "budget": {
+      "measurement": "M-009.v1 forward FLOPs",
+      "flops_per_token_8L": 5736058880,
+      "flops_per_token_16L": 9123307520,
+      "train_flops": {
+        "short": {
+          "staged": 10170157498368000,
+          "randcopy": 10170157498368000,
+          "direct16": 10173728654622720,
+          "control8": 10167416751390720
+        },
+        "long": {
+          "staged": 37156395417600000,
+          "direct16": 37154195463208960,
+          "control8": 37157179878277120
+        }
+      }
+    },
+    "claims": {
+      "method_vs_direct": "staged - direct16 (short)",
+      "method_vs_no_growth": "staged - control8 (short)",
+      "transferred_vs_random_copies": "staged - randcopy (short)"
+    },
+    "claim_rule": "a difference counts only if it has the same sign in all 3 seeds and |mean paired difference| > 2 x SD of the 3 paired differences (research/DECISIONS/2026-12-04-decision-rule.md); the method is called better only if staged beats BOTH direct16 and control8 by this rule; the long regime has 2 seeds: numbers only",
+    "secondary": "held-out CE curve; training loss before growth, its maximum in the first 100 steps after growth and its end value; CKA(copy, source)",
+    "stage_protocol": {
+      "followed": [
+        "P1 own components inert at start (block parity)",
+        "P2 linear LR warm-up over 100 steps; only new components trainable in staged/randcopy S1 and in control8",
+        "P4 growth identity gate",
+        "P5 fresh optimizer and warm-up after growth"
+      ],
+      "deviations": [
+        "P0: no attention residuals (D1), one FFN per 4 layers (D3), no routed experts (D4), 32 of 96 heads (D5)",
+        "P2: the condition \"CE not worse at the end of the stage\" is checked in analysis, not enforced by code",
+        "P3: no gradual unfreezing; direct16 trains blocks 2,3 from step 1 and the grown copies are all trainable at once"
+      ]
+    },
+    "limitations": "staged and randcopy start the optimizer and warm up twice, direct16 and control8 once; control8 trains a smaller parameter set; seeds change data order (and random-copy initialisation); warm-up changes the training program, so numbers are not comparable with E007-E018",
+    "stop": "a failed arm is recorded and the next one runs; arms that do not fit the session budget are skipped from the end of the list"
+  },
+  "arms": [
+    {
+      "name": "staged_s0",
+      "timeout_sec": 2400,
+      "note": "method: 8 layers, growth to 16, CKA penalty",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 300,
+        "K3_S3_STEPS": 900
+      }
+    },
+    {
+      "name": "direct16_s0",
+      "timeout_sec": 1500,
+      "note": "baseline: 16 layers at once, FLOP-matched",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 16,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 1089,
+        "K3_S1_TRAIN_BLOCKS": "2,3",
+        "K3_BASE_FFN_LAYERS": "1,1,68,90"
+      }
+    },
+    {
+      "name": "control8_s0",
+      "timeout_sec": 1200,
+      "note": "baseline: no growth, FLOP-matched",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 8,
+        "K3_S1_STEPS": 1731
+      }
+    },
+    {
+      "name": "randcopy_s0",
+      "timeout_sec": 1800,
+      "note": "control: growth with random-init copies",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 300,
+        "K3_S3_STEPS": 900,
+        "K3_COPY_INIT": "random"
+      }
+    },
+    {
+      "name": "staged_s1",
+      "timeout_sec": 1800,
+      "note": "method: 8 layers, growth to 16, CKA penalty",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 1,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 300,
+        "K3_S3_STEPS": 900
+      }
+    },
+    {
+      "name": "direct16_s1",
+      "timeout_sec": 1500,
+      "note": "baseline: 16 layers at once, FLOP-matched",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 1,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 16,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 1089,
+        "K3_S1_TRAIN_BLOCKS": "2,3",
+        "K3_BASE_FFN_LAYERS": "1,1,68,90"
+      }
+    },
+    {
+      "name": "control8_s1",
+      "timeout_sec": 1200,
+      "note": "baseline: no growth, FLOP-matched",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 1,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 8,
+        "K3_S1_STEPS": 1731
+      }
+    },
+    {
+      "name": "randcopy_s1",
+      "timeout_sec": 1800,
+      "note": "control: growth with random-init copies",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 1,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 300,
+        "K3_S3_STEPS": 900,
+        "K3_COPY_INIT": "random"
+      }
+    },
+    {
+      "name": "staged_s2",
+      "timeout_sec": 1800,
+      "note": "method: 8 layers, growth to 16, CKA penalty",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 2,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 300,
+        "K3_S3_STEPS": 900
+      }
+    },
+    {
+      "name": "direct16_s2",
+      "timeout_sec": 1500,
+      "note": "baseline: 16 layers at once, FLOP-matched",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 2,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 16,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 1089,
+        "K3_S1_TRAIN_BLOCKS": "2,3",
+        "K3_BASE_FFN_LAYERS": "1,1,68,90"
+      }
+    },
+    {
+      "name": "control8_s2",
+      "timeout_sec": 1200,
+      "note": "baseline: no growth, FLOP-matched",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 2,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 8,
+        "K3_S1_STEPS": 1731
+      }
+    },
+    {
+      "name": "randcopy_s2",
+      "timeout_sec": 1800,
+      "note": "control: growth with random-init copies",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 2,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 300,
+        "K3_S3_STEPS": 900,
+        "K3_COPY_INIT": "random"
+      }
+    },
+    {
+      "name": "staged_long_s0",
+      "timeout_sec": 3600,
+      "note": "method: 8 layers, growth to 16, CKA penalty (long regime)",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 300,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 600,
+        "K3_S3_STEPS": 3600
+      }
+    },
+    {
+      "name": "direct16_long_s0",
+      "timeout_sec": 3600,
+      "note": "baseline: 16 layers at once, FLOP-matched (long regime)",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 300,
+        "K3_N_BASE": 16,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 3977,
+        "K3_S1_TRAIN_BLOCKS": "2,3",
+        "K3_BASE_FFN_LAYERS": "1,1,68,90"
+      }
+    },
+    {
+      "name": "control8_long_s0",
+      "timeout_sec": 2700,
+      "note": "baseline: no growth, FLOP-matched (long regime)",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 300,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 8,
+        "K3_S1_STEPS": 6326
+      }
+    },
+    {
+      "name": "staged_long_s1",
+      "timeout_sec": 3600,
+      "note": "method: 8 layers, growth to 16, CKA penalty (long regime)",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 1,
+        "K3_EVAL_EVERY": 300,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 600,
+        "K3_S3_STEPS": 3600
+      }
+    },
+    {
+      "name": "direct16_long_s1",
+      "timeout_sec": 3600,
+      "note": "baseline: 16 layers at once, FLOP-matched (long regime)",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 1,
+        "K3_EVAL_EVERY": 300,
+        "K3_N_BASE": 16,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 3977,
+        "K3_S1_TRAIN_BLOCKS": "2,3",
+        "K3_BASE_FFN_LAYERS": "1,1,68,90"
+      }
+    },
+    {
+      "name": "control8_long_s1",
+      "timeout_sec": 2700,
+      "note": "baseline: no growth, FLOP-matched (long regime)",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 1,
+        "K3_EVAL_EVERY": 300,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 8,
+        "K3_S1_STEPS": 6326
+      }
+    }
+  ]
+}

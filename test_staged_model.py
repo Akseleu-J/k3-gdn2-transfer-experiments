@@ -109,6 +109,21 @@ check('gradient_flows_to_copy_params', float(np.abs(np.asarray(grads['block_2'][
       'CKA on contributions gives grad at zero-init (audit F1)')
 check('ce_finite_step', np.isfinite(float(ce)), f'ce={float(ce):.4f}')
 
+# (ii-b) linear LR warm-up (STAGE_PROTOCOL P2/P5): ramp values, default unchanged, restart with a fresh state
+from staged_transfer import lr_schedule
+s = lr_schedule(100)
+check('warmup_ramp_values', abs(float(s(0)) - 1e-6) < 1e-9 and abs(float(s(99)) - 1e-4) < 1e-9 and abs(float(s(5000)) - 1e-4) < 1e-9
+      and abs(float(s(49)) - 5e-5) < 1e-8, f's0={float(s(0)):.2e} s49={float(s(49)):.2e} s99={float(s(99)):.2e}')
+check('warmup_off_is_constant', lr_schedule(0) == 1e-4)
+small = {'w': jnp.ones((3, 3), jnp.float32)}
+g = {'w': jnp.full((3, 3), 0.1, jnp.float32)}
+def first_step(warm):
+    t = make_tx(small, warmup=warm); state = t.init(small)
+    u, _ = t.update(g, state, small)
+    return float(np.abs(np.asarray(u['w'])).max())
+ratio = first_step(100) / first_step(0)
+check('warmup_scales_first_update', abs(ratio - 0.01) < 1e-4, f'first update ratio {ratio:.5f}')
+
 # (iv) A+B arm: lm_head-trainable mask (audit run 2 follow-up)
 mask_default = trainable_mask(flat_grown, 'new', [])
 mask_lm = trainable_mask(flat_grown, 'new', [], extra_prefixes=('lm_head/',))

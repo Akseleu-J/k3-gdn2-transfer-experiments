@@ -160,6 +160,24 @@ jobs:
         run: |
           python staged_transfer.py
           python -c "import json; r=json.load(open('.qa_rev2/report.json')); assert r['status']=='COMPLETED' and r['env']['student_rev']=='v2'"
+      - name: LR warm-up runs through base training, growth and warm-up (research/STAGE_PROTOCOL.md P2, P5)
+        env:
+          K3_STAGED_RUN: smoke
+          K3_S1_STEPS: 3
+          K3_S3_STEPS: 3
+          K3_SEQ: 16
+          K3_BATCH: 2
+          K3_WARMUP_STEPS: 2
+          K3_ARTIFACTS: .qa_warmup
+        run: |
+          python staged_transfer.py
+          python - <<'PY'
+          import json
+          r = json.load(open('.qa_warmup/report.json'))
+          assert r['status'] == 'COMPLETED' and r['env']['warmup_steps'] == 2, (r['status'], r['env'])
+          for k in ('S1_base', 'S3_warmup'):
+              assert r['stages'][k]['steps_done'] == 3 and all(m['accepted'] for m in r['stages'][k]['metrics']), r['stages'][k]
+          PY
       - name: Driver CLI sanity
         run: python colab_run.py --help > /dev/null
       - name: Package arms file is valid (names, K3_* env only, timeouts within 8 h)
@@ -182,6 +200,28 @@ jobs:
               for shape in ('d16', 'c8'):
                   x, y = dict(pair[f'{shape}_v3_s{s}']), dict(pair[f'{shape}_v2_s{s}'])
                   assert x.pop('K3_STUDENT_REV') == 'v3' and y.pop('K3_STUDENT_REV') == 'v2' and x == y, (shape, s)
+          e19 = json.load(open('arms/2026-12-05_e019_growth.json'))
+          n19 = [a['name'] for a in e19['arms']]
+          assert len(n19) == len(set(n19)) == 18 and all(re.fullmatch(r'[A-Za-z0-9_-]+', n) for n in n19)
+          assert all(k.startswith('K3_') for a in e19['arms'] for k in a['env'])
+          assert e19['total_budget_sec'] == 28800 and max(a['timeout_sec'] for a in e19['arms']) < 28800
+          same = ('K3_BATCH', 'K3_EVAL_WINDOWS', 'K3_TRAIN_BYTES', 'K3_STEP_DIAG', 'K3_STUDENT_REV', 'K3_WARMUP_STEPS')
+          assert len({tuple(a['env'][k] for k in same) for a in e19['arms']}) == 1
+          arm = {a['name']: dict(a['env']) for a in e19['arms']}
+          for s in (0, 1, 2):
+              x, y = dict(arm[f'staged_s{s}']), dict(arm[f'randcopy_s{s}'])
+              assert y.pop('K3_COPY_INIT') == 'random' and x == y, s
+          pre = e19['preregistration']
+          assert all(pre[k] for k in ('primary_metric', 'claim_rule', 'stop', 'stage_protocol', 'limitations'))
+          fl = {8: pre['budget']['flops_per_token_8L'], 16: pre['budget']['flops_per_token_16L']}
+          for regime, suffix in (('short', '_s0'), ('long', '_long_s0')):
+              members = pre['budget']['train_flops'][regime]
+              assert max(members.values()) / min(members.values()) < 1.002, (regime, members)
+              for kind, total in members.items():
+                  e = arm[kind + suffix]
+                  n0, n1 = e['K3_N_BASE'], e['K3_TARGET']
+                  got = 8 * 128 * (e['K3_S1_STEPS'] * fl[n0] + (e['K3_S3_STEPS'] * fl[n1] if n1 > n0 else 0))
+                  assert got == total, (regime, kind, got, total)
           v2 = json.load(open('arms/2026-12-02_e017_v2.json'))
           names = [a['name'] for a in v2['arms']]
           assert len(names) == len(set(names)), 'duplicate arm names'
