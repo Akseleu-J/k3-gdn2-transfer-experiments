@@ -233,7 +233,7 @@ barred = np.asarray(grown_model.apply({'params': params_grown}, probe_ids).astyp
 st.BARRIER = set()
 check('barriers_keep_function', float(np.abs(plain - barred).max()) < 1e-3, f'{float(np.abs(plain - barred).max()):.2e}')
 names = [v['name'] for v in st.probe_variants()]
-check('probe_variants_unique_and_reference_first', len(names) == len(set(names)) == 18 and names[:2] == ['orig', 'orig_repeat'], str(len(names)))
+check('probe_variants_unique_and_reference_first', len(names) == len(set(names)) == 21 and names[:2] == ['orig', 'orig_repeat'], str(len(names)))
 
 # (xi) E017 controls: random copies keep the identity; the token cache and chunking are exact
 import tempfile

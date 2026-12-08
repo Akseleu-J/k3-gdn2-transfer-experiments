@@ -1,0 +1,131 @@
+{
+  "package": "E020: which S3 step program is finite for the grown v3 student (INC-005), and whether the method arm now runs end to end (INC-008); TPU v5e-8",
+  "total_budget_sec": 10800,
+  "archive": {
+    "final_npz_max_mb": 512
+  },
+  "memory_guard": {
+    "sample_sec": 15,
+    "host_used_reset_pct": 40,
+    "host_used_kill_pct": 95,
+    "kill_samples": 3,
+    "disk_used_reset_pct": 85,
+    "hbm_dirty_frac": 0.1,
+    "max_resets": 3,
+    "settle_sec": 15
+  },
+  "preregistration": {
+    "design": "probe_p3: the E019 staged_s0 grown state (v3, warm-up, gradual unfreezing), 21 compiled step programs on the same parameters and batch, no update. method_s0: the E019 staged_s0 arm unchanged, with the memory fix. probe_nofreeze: probe_p3 without gradual unfreezing.",
+    "primary_metric": "finite / non-finite loss and gradient norm per compiled variant (probe arms); number of accepted S3 steps (method_s0)",
+    "claims": {
+      "reproduction": "probe_p3 variant step_diag (the program E019 ran) is non-finite",
+      "fix": "method_s0 completes all 837 S3 steps, with or without the automatic fallback"
+    },
+    "readings": {
+      "probe_p3 step_diag finite": "the E019 failure is not reproduced; no program is chosen from this run",
+      "diag_barrier_all finite": "the existing automatic fallback is a usable S3 program",
+      "diag_barrier_all non-finite, diag_no_remat finite": "a no-remat S3 program is needed (new arms and a memory check required)",
+      "diag_grad_ce_only finite, step_diag non-finite": "the CKA penalty inside the gradient program is involved, as in E016",
+      "probe_nofreeze step_diag finite, probe_p3 step_diag non-finite": "gradual unfreezing changes whether the failure occurs",
+      "a variant fails with out-of-memory": "recorded as no information"
+    },
+    "claim_rule": "diagnostic only; no method or quality claim; one seed; method_s0 numbers are not compared with other arms",
+    "secondary": "S3_memory (base state released), HBM before S3, held-out CE of method_s0",
+    "stage_protocol": {
+      "followed": [
+        "P1",
+        "P2 linear warm-up",
+        "P3 gradual unfreezing (probe_p3, method_s0)",
+        "P4 growth identity gate",
+        "P5 fresh optimizer and warm-up"
+      ],
+      "deviations": [
+        "P0: D1, D3, D4, D5, D6 (research/STAGE_PROTOCOL.md)",
+        "probe_nofreeze runs without P3 on purpose, to isolate its effect",
+        "probe arms stop before P5 training"
+      ]
+    },
+    "limitations": "a finite variant on one state and batch does not prove it stays finite for other seeds or later steps; barriers and remat change compiler fusion, so a finite variant names a workaround, not a cause",
+    "stop": "a failed arm is recorded and the next one runs"
+  },
+  "arms": [
+    {
+      "name": "probe_p3",
+      "timeout_sec": 3600,
+      "note": "21 step programs on the E019 grown state",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_UNFREEZE_AT": "101,201,301",
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 400,
+        "K3_S3_STEPS": 837,
+        "K3_S1_TRAIN_BLOCKS": "0,1",
+        "K3_PROBE_MATRIX": 1
+      }
+    },
+    {
+      "name": "method_s0",
+      "timeout_sec": 2400,
+      "note": "E019 staged_s0 with the memory fix",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_UNFREEZE_AT": "101,201,301",
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 400,
+        "K3_S3_STEPS": 837,
+        "K3_S1_TRAIN_BLOCKS": "0,1"
+      }
+    },
+    {
+      "name": "probe_nofreeze",
+      "timeout_sec": 3600,
+      "note": "same probe without gradual unfreezing",
+      "env": {
+        "K3_STAGED_RUN": "real",
+        "K3_BATCH": 8,
+        "K3_EVAL_WINDOWS": 256,
+        "K3_ALLOW_HIGH_CE0": 1,
+        "K3_S1_TRAINABLE": "new",
+        "K3_CKPT_MAX_LEAF_MB": 1,
+        "K3_STEP_DIAG": 1,
+        "K3_TRAIN_BYTES": 24000000,
+        "K3_STUDENT_REV": "v3",
+        "K3_WARMUP_STEPS": 100,
+        "K3_LAMBDA_ORTH": 0.01,
+        "K3_SEED": 0,
+        "K3_EVAL_EVERY": 150,
+        "K3_N_BASE": 8,
+        "K3_TARGET": 16,
+        "K3_S1_STEPS": 400,
+        "K3_S3_STEPS": 837,
+        "K3_PROBE_MATRIX": 1
+      }
+    }
+  ]
+}

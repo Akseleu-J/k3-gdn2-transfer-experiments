@@ -23,7 +23,7 @@ Env interface (defaults for a bounded mechanics test):
   K3_ARTIFACTS, K3_CACHE_DIR, K3_ENWIK8_PATH, K3_REVISION, HF_TOKEN, K3_SEED
 Scope: candidate student; no teacher parity, speed or quality claims.
 """
-import os, sys, time, json, math, gc, re, struct, traceback, hashlib, zlib
+import os, sys, time, json, math, gc, re, struct, traceback, hashlib, zlib, weakref
 from pathlib import Path
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -629,7 +629,10 @@ def probe_variants():
              dict(name='forward_ce_cka', kind='forward', cka=True), train('grad_ce_only', cka=False), train('barrier_all', barrier=every)]
             + [train(f'barrier_block{b}', barrier=[f'{s}@{b}' for s in BARRIER_SITES]) for b in range(4)]
             + [train(f'barrier_b3_{s}', barrier=[f'{s}@3']) for s in BARRIER_SITES]
-            + [train('barrier_b2_block', barrier=['block@2']), train('step_diag', step_diag=True), train('no_remat', remat=False)])
+            + [train('barrier_b2_block', barrier=['block@2']), train('step_diag', step_diag=True), train('no_remat', remat=False)]
+            # E020: the same perturbations on the program the comparison arms really run (K3_STEP_DIAG=1)
+            + [train('diag_barrier_all', barrier=every, step_diag=True), train('diag_no_remat', step_diag=True, remat=False),
+               train('diag_grad_ce_only', step_diag=True, cka=False)])
 
 
 def run_probe_matrix(model, tr, fr, tx, op, batch):
@@ -712,6 +715,7 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
                 REPORT[f'failure_{report_key}'] = found
                 global BARRIER
                 program['fallback'] = True; BARRIER = {f'{s}@*' for s in BARRIER_SITES}
+                program['step'] = None; jax.clear_caches(); gc.collect()     # unload the rejected program first (INC-008)
                 program['step'] = make_train_step(model, tx, collect_gram, stage_tag, STEP_DIAG)
                 rep['program_fallback'] = {'step': step, 'program': 'optimization_barrier at every site', 'diagnostics': f'failure_{report_key}'}
                 REPORT['program_fallback'] = rep['program_fallback']; save_rpt()
@@ -1377,6 +1381,15 @@ def run_pipeline():
     chk('S2', 'function_preservation_numeric', maxdiff <= tol and kl <= 1e-4,
         f'max_abs_diff={maxdiff:.2e} tol={tol:.2e} kl={kl:.2e} bitwise={bitwise}')
     REPORT['S2_growth'] = {'max_abs_diff': maxdiff, 'tol_4ulp_bf16': tol, 'kl': kl, 'bitwise': bitwise, 'penalty_pairs': PAIRS}; save_rpt()
+
+    # INC-008: nothing of the base stage may stay on the devices during S3 (E019: its optimizer state filled the HBM
+    # and the fallback step program could not be loaded). Compiled S1/S2 programs are released too.
+    base_state = [weakref.ref(x) for x in jax.tree.leaves((tr1, op1, fr1))]
+    del tr1, op1, fr1, tx1, lb, lg, pb, pg                 # pb: a full logit table on one device
+    jax.clear_caches(); gc.collect()
+    REPORT['S3_memory'] = {'base_state_leaves': len(base_state), 'base_state_alive': sum(r() is not None for r in base_state),
+                           'live_array_bytes': sum(x.nbytes for x in jax.live_arrays()), 'hbm': mem_guard.hbm_stats(jax.local_devices())}
+    save_rpt()
 
     # ----------------------------- S3: warmup with CKA penalty on contributions -----------------------------
     pg = flatten_dict(params_grown, sep='/')
