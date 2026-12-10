@@ -59,6 +59,7 @@ HBM_DIRTY_FRAC = float(os.environ.get('K3_HBM_DIRTY_FRAC', 0.10))
 PROC_T0 = time.monotonic()
 assert COPY_SOURCE in ('base', 'teacher'), COPY_SOURCE
 REMAT = os.environ.get('K3_REMAT', '1') == '1'            # block rematerialization (diagnostic switch, INC-005)
+S3_REMAT = os.environ.get('K3_S3_REMAT', '1' if REMAT else '0') == '1'   # the grown-model step only (E020: finite without)
 STEP_DIAG = os.environ.get('K3_STEP_DIAG', '0') == '1'    # also return the train step's own primal diagnostics
 PROBE_MATRIX = os.environ.get('K3_PROBE_MATRIX', '0') == '1'   # E016: compile program variants on the first S3 batch, no S3 training
 TRAIN_BYTES = int(os.environ.get('K3_TRAIN_BYTES', 2_000_000))   # enwik8 prefix used for training (held-out slice is fixed)
@@ -141,7 +142,7 @@ REPORT['env'] = {'python': sys.version, 'jax': jax.__version__, 'backend': jax.d
                  'devices': [str(x) for x in devices], 'run': RUN, 'stages': {'S1': S1_STEPS, 'S3': S3_STEPS, 'S4': S4_STEPS},
                  'lambda_orth': LAMBDA_ORTH, 'cka_tokens': CKA_TOKENS, 'n_base': N_BASE, 'target': TARGET,
                  'seq': SEQ, 'batch': BATCH, 'seed': SEED, 'student_rev': STUDENT_REV, 'warmup_steps': WARMUP_STEPS,
-                 'unfreeze_at': UNFREEZE_AT}
+                 'unfreeze_at': UNFREEZE_AT, 's3_remat': S3_REMAT}
 REPORT['packages'] = {k: importlib.metadata.version(k) for k in ['jax', 'jaxlib', 'flax', 'optax', 'numpy', 'ml_dtypes', 'requests']}
 save_rpt()
 HF_TOKEN = os.environ.get('HF_TOKEN')
@@ -722,7 +723,11 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
                 print('[program fallback] rejected step', step, '-> retrying with barriers;', json.dumps(found.get('summary', found), default=str)[:1500], flush=True)
                 row, primal = execute(step, batch)
             if eval_fn is not None and (step in eval_at or (EVAL_EVERY and (step % EVAL_EVERY == 0 or step == steps))):
-                row['ce_val'] = eval_fn(tr)
+                try:
+                    row['ce_val'] = eval_fn(tr)
+                except Exception as exc:                 # a curve point must not kill the arm; the end value is measured again
+                    if 'RESOURCE_EXHAUSTED' not in str(exc): raise
+                    row['ce_val_error'] = str(exc)[:200]
             slim = {k: v for k, v in row.items() if not k.endswith('_gram')}
             rep.setdefault('metrics', []).append(slim)
             with mpath.open('a', encoding='utf-8') as mf: mf.write(json.dumps(row) + chr(10))
@@ -1025,7 +1030,7 @@ def run_bench(model, tr, fr, tx, op, ids, with_cka):
 
 
 def run_pipeline():
-    global PAIRS
+    global PAIRS, REMAT
     REPORT['stages'] = {}
 
     if RUN == 'smoke':
@@ -1406,8 +1411,12 @@ def run_pipeline():
         REPORT['stages']['S3_warmup'] = {'status': 'SKIPPED_PROBE_MATRIX'}; REPORT['stages']['S4_full'] = {'status': 'SKIPPED_PROBE_MATRIX'}
         REPORT['status'] = 'COMPLETED'; save_rpt()
         return
+    base_remat, REMAT = REMAT, S3_REMAT                 # read when the S3 step program is traced
     tr3, op3, rep3 = run_stage('S3', grown_model, tr3, fr3, tx3, op3, S3_STEPS, train_ids, 'S3_warmup', 3, collect_gram=True,
                                eval_fn=lambda t: eval_ce(grown_model, t, fr3, val_ids), probe=probe)
+    REMAT = base_remat
+    REPORT['stages']['S3_warmup']['remat'] = S3_REMAT
+    jax.clear_caches(); gc.collect()                    # unload the step program before the final evaluation
     if S3_STEPS: save_trainable('S3_warmup', tr3)
     zg = flatten_dict(jax.device_get(merge(tr3, fr3)), sep='/')
     zero_norms = {k: float(np.linalg.norm(np.asarray(v))) for k, v in zg.items()

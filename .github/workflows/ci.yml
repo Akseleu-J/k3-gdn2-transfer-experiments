@@ -188,6 +188,7 @@ jobs:
           K3_WARMUP_STEPS: 2
           K3_S1_TRAIN_BLOCKS: '0,1'
           K3_UNFREEZE_AT: '2,3,4'
+          K3_S3_REMAT: '0'
           K3_ARTIFACTS: .qa_unfreeze
         run: |
           python staged_transfer.py
@@ -199,7 +200,7 @@ jobs:
           m = r['stages']['S1_base']['metrics']
           assert len(m) == 5 and all(x['accepted'] for x in m) and [x['step'] for x in m if 'ce_val' in x] == [1, 2, 3], m   # the step before each release
           assert 'ce_val_end' in r['stages']['S1_base'], r['stages']['S1_base'].keys()
-          assert r['stages']['S3_warmup']['status'] == 'COMPLETED'
+          assert r['stages']['S3_warmup']['status'] == 'COMPLETED' and r['stages']['S3_warmup']['remat'] is False
           mem = r['S3_memory']
           assert mem['base_state_leaves'] > 0 and mem['base_state_alive'] == 0, mem     # INC-008
           PY
@@ -255,6 +256,12 @@ jobs:
           assert m == arm['staged_s0'], 'method_s0 must be the E019 arm unchanged'
           assert e20['probe_p3'] == dict(m, K3_PROBE_MATRIX=1)
           assert e20['probe_nofreeze'] == {k: v for k, v in e20['probe_p3'].items() if k not in ('K3_UNFREEZE_AT', 'K3_S1_TRAIN_BLOCKS')}
+          e21 = json.load(open('arms/2026-12-10_e021_growth.json'))
+          assert [a['name'] for a in e21['arms']] == n19 and e21['total_budget_sec'] == 28800
+          for a in e21['arms']:
+              want = dict(arm[a['name']], **({'K3_S3_REMAT': 0} if arm[a['name']]['K3_TARGET'] > arm[a['name']]['K3_N_BASE'] else {}))
+              assert a['env'] == want, a['name']
+          assert e21['preregistration']['claim_rule'] == pre['claim_rule']
           v2 = json.load(open('arms/2026-12-02_e017_v2.json'))
           names = [a['name'] for a in v2['arms']]
           assert len(names) == len(set(names)), 'duplicate arm names'
