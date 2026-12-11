@@ -201,6 +201,7 @@ jobs:
           assert len(m) == 5 and all(x['accepted'] for x in m) and [x['step'] for x in m if 'ce_val' in x] == [1, 2, 3], m   # the step before each release
           assert 'ce_val_end' in r['stages']['S1_base'], r['stages']['S1_base'].keys()
           assert r['stages']['S3_warmup']['status'] == 'COMPLETED' and r['stages']['S3_warmup']['remat'] is False
+          assert len(r['stages']['S3_warmup']['jit_cache_sizes']) == 3, r['stages']['S3_warmup']        # INC-008
           mem = r['S3_memory']
           assert mem['base_state_leaves'] > 0 and mem['base_state_alive'] == 0, mem     # INC-008
           PY
@@ -210,7 +211,7 @@ jobs:
         run: |
           python - <<'PY'
           import json, re
-          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json', 'arms/2026-12-01_e016_ops.json', 'arms/2026-12-02_e017_v2.json', 'arms/2026-12-04_e018_transfer.json', 'arms/2026-12-08_e020_growth_diag.json'):
+          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json', 'arms/2026-12-01_e016_ops.json', 'arms/2026-12-02_e017_v2.json', 'arms/2026-12-04_e018_transfer.json', 'arms/2026-12-08_e020_growth_diag.json', 'arms/2026-12-11_e022_growth_only.json'):
               spec = json.load(open(path))
               assert all(re.fullmatch(r'[A-Za-z0-9_-]+', a['name']) for a in spec['arms'])
               assert all(k.startswith('K3_') for a in spec['arms'] for k in a['env'])
@@ -262,6 +263,13 @@ jobs:
               want = dict(arm[a['name']], **({'K3_S3_REMAT': 0} if arm[a['name']]['K3_TARGET'] > arm[a['name']]['K3_N_BASE'] else {}))
               assert a['env'] == want, a['name']
           assert e21['preregistration']['claim_rule'] == pre['claim_rule']
+          e22 = json.load(open('arms/2026-12-11_e022_growth_only.json'))
+          by21 = {a['name']: a['env'] for a in e21['arms']}
+          assert [a['name'] for a in e22['arms']] == ['staged_s0', 'staged_s1', 'staged_s2', 'randcopy_s0', 'randcopy_s1', 'randcopy_s2',
+                                                       'staged_long_s0', 'staged_long_s1', 'direct16_s0', 'control8_s0']
+          assert all(a['env'] == by21[a['name']] for a in e22['arms']), 'E022 arms must equal the E021 arms'
+          assert e22['total_budget_sec'] == 18000 and e22['preregistration']['claim_rule'] == e21['preregistration']['claim_rule']
+          assert e22['preregistration']['reuse_of_e021_baselines']
           v2 = json.load(open('arms/2026-12-02_e017_v2.json'))
           names = [a['name'] for a in v2['arms']]
           assert len(names) == len(set(names)), 'duplicate arm names'

@@ -708,6 +708,14 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
         for step in range(1, steps + 1):
             batch = jax.device_put(sample(ids, data_key(stage_tag, step), BATCH, SEQ), batch_sharding)   # audit M1
             row, primal = execute(step, batch)
+            if stage_tag == 3 and step <= 3:
+                # INC-008 (E021): the first call may be followed by a recompilation while the first program is still
+                # loaded (6.3 GiB each); unload it after step 1 and record how many programs are cached.
+                try: size = program['step']._cache_size()
+                except Exception: size = None
+                rep.setdefault('jit_cache_sizes', []).append(size)
+                if step == 1:
+                    jax.clear_caches(); gc.collect()
             if not row['accepted'] and PROGRAM_FALLBACK and not program['fallback']:
                 try:                       # the rejected update left tr unchanged: these are the pre-step parameters
                     found = diagnose_failure(model, tr, fr, batch, probe, primal)
