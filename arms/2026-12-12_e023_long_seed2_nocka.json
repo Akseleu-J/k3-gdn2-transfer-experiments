@@ -144,7 +144,7 @@
     },
     {
       "name": "randblocks8_s0",
-      "timeout_sec": 2400,
+      "timeout_sec": 1500,
       "note": "claim B: control8 with random instead of teacher block weights (same trainable set, teacher embed/lm_head)",
       "env": {
         "K3_STAGED_RUN": "real",
@@ -170,7 +170,7 @@
     },
     {
       "name": "randblocks8_s1",
-      "timeout_sec": 2400,
+      "timeout_sec": 1500,
       "note": "claim B: control8 with random instead of teacher block weights (same trainable set, teacher embed/lm_head)",
       "env": {
         "K3_STAGED_RUN": "real",
@@ -196,7 +196,7 @@
     },
     {
       "name": "randblocks8_s2",
-      "timeout_sec": 2400,
+      "timeout_sec": 1500,
       "note": "claim B: control8 with random instead of teacher block weights (same trainable set, teacher embed/lm_head)",
       "env": {
         "K3_STAGED_RUN": "real",
@@ -222,7 +222,7 @@
     },
     {
       "name": "scratch8_s0",
-      "timeout_sec": 2400,
+      "timeout_sec": 1800,
       "note": "claim B: the same 8-layer student from scratch, every parameter trainable, no teacher weight",
       "env": {
         "K3_STAGED_RUN": "real",
@@ -246,7 +246,7 @@
     },
     {
       "name": "scratch8_s1",
-      "timeout_sec": 2400,
+      "timeout_sec": 1800,
       "note": "claim B: the same 8-layer student from scratch, every parameter trainable, no teacher weight",
       "env": {
         "K3_STAGED_RUN": "real",
@@ -270,7 +270,7 @@
     },
     {
       "name": "scratch8_s2",
-      "timeout_sec": 2400,
+      "timeout_sec": 1800,
       "note": "claim B: the same 8-layer student from scratch, every parameter trainable, no teacher weight",
       "env": {
         "K3_STAGED_RUN": "real",
