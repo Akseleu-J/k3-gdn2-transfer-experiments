@@ -211,7 +211,7 @@ jobs:
         run: |
           python - <<'PY'
           import json, re
-          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json', 'arms/2026-12-01_e016_ops.json', 'arms/2026-12-02_e017_v2.json', 'arms/2026-12-04_e018_transfer.json', 'arms/2026-12-08_e020_growth_diag.json', 'arms/2026-12-11_e022_growth_only.json'):
+          for path in ('arms/2026-11-26_package.json', 'arms/2026-11-29_method_v1.json', 'arms/2026-11-30_e015_nan.json', 'arms/2026-12-01_e016_ops.json', 'arms/2026-12-02_e017_v2.json', 'arms/2026-12-04_e018_transfer.json', 'arms/2026-12-08_e020_growth_diag.json', 'arms/2026-12-11_e022_growth_only.json', 'arms/2026-12-12_e023_long_seed2_nocka.json'):
               spec = json.load(open(path))
               assert all(re.fullmatch(r'[A-Za-z0-9_-]+', a['name']) for a in spec['arms'])
               assert all(k.startswith('K3_') for a in spec['arms'] for k in a['env'])
@@ -270,6 +270,13 @@ jobs:
           assert all(a['env'] == by21[a['name']] for a in e22['arms']), 'E022 arms must equal the E021 arms'
           assert e22['total_budget_sec'] == 18000 and e22['preregistration']['claim_rule'] == e21['preregistration']['claim_rule']
           assert e22['preregistration']['reuse_of_e021_baselines']
+          e23 = json.load(open('arms/2026-12-12_e023_long_seed2_nocka.json'))
+          assert [a['name'] for a in e23['arms']] == ['staged_long_s2', 'control8_long_s2', 'direct16_long_s2', 'staged_nocka_s0', 'staged_nocka_s1', 'staged_nocka_s2']
+          for a in e23['arms']:
+              src = by21[a['name'].replace('_nocka', '') if 'nocka' in a['name'] else a['name'].replace('_s2', '_s0')]
+              diff = {k for k in set(src) | set(a['env']) if src.get(k) != a['env'].get(k)}
+              assert diff == ({'K3_LAMBDA_ORTH'} if 'nocka' in a['name'] else {'K3_SEED'}), (a['name'], diff)
+          assert e23['total_budget_sec'] == 18000 and e23['preregistration']['refutation']
           v2 = json.load(open('arms/2026-12-02_e017_v2.json'))
           names = [a['name'] for a in v2['arms']]
           assert len(names) == len(set(names)), 'duplicate arm names'
