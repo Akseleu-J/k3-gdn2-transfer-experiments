@@ -178,6 +178,25 @@ jobs:
           for k in ('S1_base', 'S3_warmup'):
               assert r['stages'][k]['steps_done'] == 3 and all(m['accepted'] for m in r['stages'][k]['metrics']), r['stages'][k]
           PY
+      - name: From-scratch control, every parameter trainable
+        env:
+          K3_STAGED_RUN: smoke
+          K3_S1_STEPS: 3
+          K3_SEQ: 16
+          K3_BATCH: 2
+          K3_N_BASE: 8
+          K3_TARGET: 8
+          K3_INIT: scratch
+          K3_WARMUP_STEPS: 2
+          K3_ARTIFACTS: .qa_scratch
+        run: |
+          python staged_transfer.py
+          python - <<'PY'
+          import json
+          r = json.load(open('.qa_scratch/report.json'))
+          assert r['env']['init'] == 'scratch' and r['status'] != 'FAILED', r.get('exception')
+          assert r['stages']['S3_warmup']['status'] == 'SKIPPED_CONTROL' and r['stages']['S1_base']['steps_done'] == 3
+          PY
       - name: Gradual unfreezing, then growth (research/STAGE_PROTOCOL.md P2-P5)
         env:
           K3_STAGED_RUN: smoke
@@ -271,8 +290,16 @@ jobs:
           assert e22['total_budget_sec'] == 18000 and e22['preregistration']['claim_rule'] == e21['preregistration']['claim_rule']
           assert e22['preregistration']['reuse_of_e021_baselines']
           e23 = json.load(open('arms/2026-12-12_e023_long_seed2_nocka.json'))
-          assert [a['name'] for a in e23['arms']] == ['staged_long_s2', 'control8_long_s2', 'direct16_long_s2', 'staged_nocka_s0', 'staged_nocka_s1', 'staged_nocka_s2']
+          assert [a['name'] for a in e23['arms']] == ['staged_long_s2', 'control8_long_s2', 'direct16_long_s2',
+              'randblocks8_s0', 'randblocks8_s1', 'randblocks8_s2', 'scratch8_s0', 'scratch8_s1', 'scratch8_s2',
+              'staged_nocka_s0', 'staged_nocka_s1', 'staged_nocka_s2']
           for a in e23['arms']:
+              if a['name'].startswith(('randblocks8', 'scratch8')):
+                  src = by21['control8' + a['name'][-3:]]
+                  diff = {k for k in set(src) | set(a['env']) if src.get(k) != a['env'].get(k)}
+                  want = {'K3_INIT_RANDOM_BLOCKS', 'K3_UNFREEZE_AT'} if 'randblocks' in a['name'] else {'K3_INIT', 'K3_S1_TRAIN_BLOCKS', 'K3_UNFREEZE_AT'}
+                  assert diff == want, (a['name'], diff)
+                  continue
               src = by21[a['name'].replace('_nocka', '') if 'nocka' in a['name'] else a['name'].replace('_s2', '_s0')]
               diff = {k for k in set(src) | set(a['env']) if src.get(k) != a['env'].get(k)}
               assert diff == ({'K3_LAMBDA_ORTH'} if 'nocka' in a['name'] else {'K3_SEED'}), (a['name'], diff)

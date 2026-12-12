@@ -63,6 +63,8 @@ S3_REMAT = os.environ.get('K3_S3_REMAT', '1' if REMAT else '0') == '1'   # the g
 STEP_DIAG = os.environ.get('K3_STEP_DIAG', '0') == '1'    # also return the train step's own primal diagnostics
 PROBE_MATRIX = os.environ.get('K3_PROBE_MATRIX', '0') == '1'   # E016: compile program variants on the first S3 batch, no S3 training
 TRAIN_BYTES = int(os.environ.get('K3_TRAIN_BYTES', 2_000_000))   # enwik8 prefix used for training (held-out slice is fixed)
+INIT = os.environ.get('K3_INIT', 'teacher')     # 'scratch': no teacher weight anywhere, every parameter trains (control)
+assert INIT in ('teacher', 'scratch'), INIT
 INIT_RANDOM_BLOCKS = [int(x) for x in os.environ.get('K3_INIT_RANDOM_BLOCKS', '').split(',') if x.strip()]   # control: default Flax init
 COPY_INIT = os.environ.get('K3_COPY_INIT', 'base')        # 'base': duplicate trained blocks; 'random': random copies, zero outputs
 assert COPY_INIT in ('base', 'random'), COPY_INIT
@@ -142,7 +144,7 @@ REPORT['env'] = {'python': sys.version, 'jax': jax.__version__, 'backend': jax.d
                  'devices': [str(x) for x in devices], 'run': RUN, 'stages': {'S1': S1_STEPS, 'S3': S3_STEPS, 'S4': S4_STEPS},
                  'lambda_orth': LAMBDA_ORTH, 'cka_tokens': CKA_TOKENS, 'n_base': N_BASE, 'target': TARGET,
                  'seq': SEQ, 'batch': BATCH, 'seed': SEED, 'student_rev': STUDENT_REV, 'warmup_steps': WARMUP_STEPS,
-                 'unfreeze_at': UNFREEZE_AT, 's3_remat': S3_REMAT}
+                 'unfreeze_at': UNFREEZE_AT, 's3_remat': S3_REMAT, 'init': INIT}
 REPORT['packages'] = {k: importlib.metadata.version(k) for k in ['jax', 'jaxlib', 'flax', 'optax', 'numpy', 'ml_dtypes', 'requests']}
 save_rpt()
 HF_TOKEN = os.environ.get('HF_TOKEN')
@@ -1185,6 +1187,7 @@ def run_pipeline():
         init_host = jax.device_get(base_model.init(rng_init, ids_small)['params'])
         for k in [k for k in patch if k.startswith('block_') and int(k.split('/')[0].split('_')[1]) in INIT_RANDOM_BLOCKS]:
             del patch[k]
+        if INIT == 'scratch': patch = {}              # every leaf keeps the default Flax initialization
         iflat = flatten_dict(init_host, sep='/'); unused = set(patch); applied = fb = random_kept = 0
         for key, val in iflat.items():
             dt = np.dtype(jax.dtypes.canonicalize_dtype(jnp.asarray(val).dtype)); shape = tuple(np.asarray(val).shape)
@@ -1195,6 +1198,8 @@ def run_pipeline():
                     elif a.ndim == 1 and len(shape) == 1 and shape[0] % a.shape[0] == 0: a = np.tile(a, shape[0] // a.shape[0])
                     else: raise ValueError(f'{key}: patch {a.shape} != model {shape}')
                 iflat[key] = a.astype(dt, copy=False); applied += 1; unused.discard(key)
+            elif INIT == 'scratch':
+                random_kept += 1
             elif key.startswith('block_') and int(key.split('/')[0].split('_')[1]) in INIT_RANDOM_BLOCKS:
                 random_kept += 1                          # control: keep the default Flax initialization of this block
             elif key.endswith('pre_ffn_norm/scale'):
@@ -1217,7 +1222,9 @@ def run_pipeline():
     if UNFREEZE_AT:
         assert S1_TRAIN_BLOCKS, 'K3_UNFREEZE_AT needs K3_S1_TRAIN_BLOCKS (the blocks whose teacher weights are released)'
         assert UNFREEZE_AT[-1] <= S1_STEPS, 'K3_UNFREEZE_AT lies beyond K3_S1_STEPS'
-    mask1 = trainable_mask(pflat, 'blocks' if S1_TRAIN_BLOCKS else 'new', S1_TRAIN_BLOCKS,
+    if INIT == 'scratch':
+        assert not S1_TRAIN_BLOCKS and not UNFREEZE_AT and TARGET == N_BASE, 'K3_INIT=scratch is a no-growth control with everything trainable'
+    mask1 = trainable_mask(pflat, 'all' if INIT == 'scratch' else 'blocks' if S1_TRAIN_BLOCKS else 'new', S1_TRAIN_BLOCKS,
                            extra_prefixes=(('lm_head/',) if S1_TRAINABLE == 'new_lm_head' else ()) + (('final_norm/',) if UNFREEZE_AT else ()))
     if UNFREEZE_AT:
         assert S1_TRAINABLE == 'new', 'K3_UNFREEZE_AT keeps embeddings and lm_head frozen'
