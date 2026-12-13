@@ -1,6 +1,6 @@
 {
   "package": "E023: growth arms that failed in E022 (staged short and long, randcopy), third seed of the long regime, the CKA ablation (lambda = 0) and transfer against random initialization (randblocks8, scratch8); TPU v5e-8",
-  "total_budget_sec": 30000,
+  "total_budget_sec": 28800,
   "archive": {
     "final_npz_max_mb": 512
   },
