@@ -1,5 +1,5 @@
 {
-  "package": "E023: growth arms that failed in E022 (staged short and long, randcopy), third seed of the long regime, the CKA ablation (lambda = 0) and transfer against random initialization (randblocks8, scratch8); TPU v5e-8",
+  "package": "E023: growth arms that failed in E022 (staged short and long), third seed of the long regime, the CKA ablation (lambda = 0) and transfer against random initialization (randblocks8, scratch8); TPU v5e-8",
   "total_budget_sec": 28800,
   "archive": {
     "final_npz_max_mb": 512
@@ -15,7 +15,7 @@
     "settle_sec": 15
   },
   "preregistration": {
-    "design": "Long regime as in E019/E021: staged 600 steps on 8 layers + 3600 grown to 16; control8 6326; direct16 3977 (equal forward FLOPs). Baselines of seeds 0 and 1 from E021; staged of all seeds and baselines of seed 2: this package. Ablation: the short-regime method with K3_LAMBDA_ORTH=0 against the short-regime method of E022, seeds 0, 1, 2. All other settings are those of E021 with K3_S3_REMAT=0. Claim B arms: randblocks8 (random block weights, teacher embeddings and output head frozen, same trainable set as control8) and scratch8 (no teacher weight, everything trainable); 1731 steps, seeds 0, 1, 2; the transfer side is control8 of E021. Amended before the push: E022 growth arms failed at step 2 (the caller kept the initial state on the devices); they are part of this package, after the fix.",
+    "design": "Long regime as in E019/E021: staged 600 steps on 8 layers + 3600 grown to 16; control8 6326; direct16 3977 (equal forward FLOPs). Baselines of seeds 0 and 1 from E021; staged of all seeds and baselines of seed 2: this package. Ablation: the short-regime method with K3_LAMBDA_ORTH=0 against the short-regime method of E022, seeds 0, 1, 2. All other settings are those of E021 with K3_S3_REMAT=0. Claim B arms: randblocks8 (random block weights, teacher embeddings and output head frozen, same trainable set as control8) and scratch8 (no teacher weight, everything trainable); 1731 steps, seeds 0, 1, 2; the transfer side is control8 of E021. Amended before the push: E022 growth arms failed at step 2 (the caller kept the initial state on the devices); they are part of this package, after the fix. The randcopy arms (FFN source of the copies, secondary) are not in this package: they did not fit under 80% of the session budget (gate G4).",
     "primary_metric": "M-001.v2 held-out CE at the end of the arm",
     "budget": {
       "measurement": "M-009.v1 forward FLOPs",
@@ -504,90 +504,6 @@
         "K3_TARGET": 16,
         "K3_S1_STEPS": 400,
         "K3_S3_STEPS": 837,
-        "K3_S1_TRAIN_BLOCKS": "0,1",
-        "K3_S3_REMAT": 0
-      }
-    },
-    {
-      "name": "randcopy_s0",
-      "timeout_sec": 2400,
-      "note": "control: growth with random-init copies",
-      "env": {
-        "K3_STAGED_RUN": "real",
-        "K3_BATCH": 8,
-        "K3_EVAL_WINDOWS": 256,
-        "K3_ALLOW_HIGH_CE0": 1,
-        "K3_S1_TRAINABLE": "new",
-        "K3_CKPT_MAX_LEAF_MB": 1,
-        "K3_STEP_DIAG": 1,
-        "K3_TRAIN_BYTES": 24000000,
-        "K3_STUDENT_REV": "v3",
-        "K3_WARMUP_STEPS": 100,
-        "K3_LAMBDA_ORTH": 0.01,
-        "K3_UNFREEZE_AT": "101,201,301",
-        "K3_SEED": 0,
-        "K3_EVAL_EVERY": 150,
-        "K3_N_BASE": 8,
-        "K3_TARGET": 16,
-        "K3_S1_STEPS": 400,
-        "K3_S3_STEPS": 837,
-        "K3_COPY_INIT": "random",
-        "K3_S1_TRAIN_BLOCKS": "0,1",
-        "K3_S3_REMAT": 0
-      }
-    },
-    {
-      "name": "randcopy_s1",
-      "timeout_sec": 2400,
-      "note": "control: growth with random-init copies",
-      "env": {
-        "K3_STAGED_RUN": "real",
-        "K3_BATCH": 8,
-        "K3_EVAL_WINDOWS": 256,
-        "K3_ALLOW_HIGH_CE0": 1,
-        "K3_S1_TRAINABLE": "new",
-        "K3_CKPT_MAX_LEAF_MB": 1,
-        "K3_STEP_DIAG": 1,
-        "K3_TRAIN_BYTES": 24000000,
-        "K3_STUDENT_REV": "v3",
-        "K3_WARMUP_STEPS": 100,
-        "K3_LAMBDA_ORTH": 0.01,
-        "K3_UNFREEZE_AT": "101,201,301",
-        "K3_SEED": 1,
-        "K3_EVAL_EVERY": 150,
-        "K3_N_BASE": 8,
-        "K3_TARGET": 16,
-        "K3_S1_STEPS": 400,
-        "K3_S3_STEPS": 837,
-        "K3_COPY_INIT": "random",
-        "K3_S1_TRAIN_BLOCKS": "0,1",
-        "K3_S3_REMAT": 0
-      }
-    },
-    {
-      "name": "randcopy_s2",
-      "timeout_sec": 2400,
-      "note": "control: growth with random-init copies",
-      "env": {
-        "K3_STAGED_RUN": "real",
-        "K3_BATCH": 8,
-        "K3_EVAL_WINDOWS": 256,
-        "K3_ALLOW_HIGH_CE0": 1,
-        "K3_S1_TRAINABLE": "new",
-        "K3_CKPT_MAX_LEAF_MB": 1,
-        "K3_STEP_DIAG": 1,
-        "K3_TRAIN_BYTES": 24000000,
-        "K3_STUDENT_REV": "v3",
-        "K3_WARMUP_STEPS": 100,
-        "K3_LAMBDA_ORTH": 0.01,
-        "K3_UNFREEZE_AT": "101,201,301",
-        "K3_SEED": 2,
-        "K3_EVAL_EVERY": 150,
-        "K3_N_BASE": 8,
-        "K3_TARGET": 16,
-        "K3_S1_STEPS": 400,
-        "K3_S3_STEPS": 837,
-        "K3_COPY_INIT": "random",
         "K3_S1_TRAIN_BLOCKS": "0,1",
         "K3_S3_REMAT": 0
       }

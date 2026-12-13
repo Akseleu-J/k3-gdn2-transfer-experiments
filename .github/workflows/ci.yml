@@ -293,7 +293,7 @@ jobs:
           e23 = json.load(open('arms/2026-12-12_e023_long_seed2_nocka.json'))
           n23 = [a['name'] for a in e23['arms']]
           assert n23 == [f'staged_s{i}' for i in range(3)] + [f'staged_long_s{i}' for i in range(3)] + ['control8_long_s2', 'direct16_long_s2'] \
-              + [f'{k}_s{i}' for k in ('randblocks8', 'scratch8', 'staged_nocka', 'randcopy') for i in range(3)], n23
+              + [f'{k}_s{i}' for k in ('randblocks8', 'scratch8', 'staged_nocka') for i in range(3)], n23
           for a in e23['arms']:
               name = a['name']
               if name in by21:
