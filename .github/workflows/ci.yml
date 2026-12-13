@@ -220,7 +220,8 @@ jobs:
           assert len(m) == 5 and all(x['accepted'] for x in m) and [x['step'] for x in m if 'ce_val' in x] == [1, 2, 3], m   # the step before each release
           assert 'ce_val_end' in r['stages']['S1_base'], r['stages']['S1_base'].keys()
           assert r['stages']['S3_warmup']['status'] == 'COMPLETED' and r['stages']['S3_warmup']['remat'] is False
-          assert len(r['stages']['S3_warmup']['jit_cache_sizes']) == 3, r['stages']['S3_warmup']        # INC-008
+          st = r['state_S3_warmup']                                                  # INC-008: E021/E022 kept two copies
+          assert st['initial_state_leaves'] > 0 and st['initial_state_alive'] == 0, st
           mem = r['S3_memory']
           assert mem['base_state_leaves'] > 0 and mem['base_state_alive'] == 0, mem     # INC-008
           PY
@@ -290,20 +291,20 @@ jobs:
           assert e22['total_budget_sec'] == 18000 and e22['preregistration']['claim_rule'] == e21['preregistration']['claim_rule']
           assert e22['preregistration']['reuse_of_e021_baselines']
           e23 = json.load(open('arms/2026-12-12_e023_long_seed2_nocka.json'))
-          assert [a['name'] for a in e23['arms']] == ['staged_long_s2', 'control8_long_s2', 'direct16_long_s2',
-              'randblocks8_s0', 'randblocks8_s1', 'randblocks8_s2', 'scratch8_s0', 'scratch8_s1', 'scratch8_s2',
-              'staged_nocka_s0', 'staged_nocka_s1', 'staged_nocka_s2']
+          n23 = [a['name'] for a in e23['arms']]
+          assert n23 == [f'staged_s{i}' for i in range(3)] + [f'staged_long_s{i}' for i in range(3)] + ['control8_long_s2', 'direct16_long_s2'] \
+              + [f'{k}_s{i}' for k in ('randblocks8', 'scratch8', 'staged_nocka', 'randcopy') for i in range(3)], n23
           for a in e23['arms']:
-              if a['name'].startswith(('randblocks8', 'scratch8')):
-                  src = by21['control8' + a['name'][-3:]]
-                  diff = {k for k in set(src) | set(a['env']) if src.get(k) != a['env'].get(k)}
-                  want = {'K3_INIT_RANDOM_BLOCKS', 'K3_UNFREEZE_AT'} if 'randblocks' in a['name'] else {'K3_INIT', 'K3_S1_TRAIN_BLOCKS', 'K3_UNFREEZE_AT'}
-                  assert diff == want, (a['name'], diff)
+              name = a['name']
+              if name in by21:
+                  assert a['env'] == by21[name], name
                   continue
-              src = by21[a['name'].replace('_nocka', '') if 'nocka' in a['name'] else a['name'].replace('_s2', '_s0')]
+              if name.startswith(('randblocks8', 'scratch8')): src, want = by21['control8' + name[-3:]], ({'K3_INIT_RANDOM_BLOCKS', 'K3_UNFREEZE_AT'} if 'randblocks' in name else {'K3_INIT', 'K3_S1_TRAIN_BLOCKS', 'K3_UNFREEZE_AT'})
+              elif 'nocka' in name: src, want = by21[name.replace('_nocka', '')], {'K3_LAMBDA_ORTH'}
+              else: src, want = by21[name.replace('_s2', '_s0')], {'K3_SEED'}
               diff = {k for k in set(src) | set(a['env']) if src.get(k) != a['env'].get(k)}
-              assert diff == ({'K3_LAMBDA_ORTH'} if 'nocka' in a['name'] else {'K3_SEED'}), (a['name'], diff)
-          assert e23['total_budget_sec'] == 18000 and e23['preregistration']['refutation']
+              assert diff == want, (name, diff)
+          assert e23['total_budget_sec'] == 30000 and e23['preregistration']['refutation']
           v2 = json.load(open('arms/2026-12-02_e017_v2.json'))
           names = [a['name'] for a in v2['arms']]
           assert len(names) == len(set(names)), 'duplicate arm names'

@@ -707,17 +707,17 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
                     if step % 100 == 1 or step == steps: row[f'{name}_gram'] = gm.round(4).tolist()
             return row, primal
 
+        initial = [weakref.ref(x) for x in jax.tree.leaves((tr, op))]
         for step in range(1, steps + 1):
             batch = jax.device_put(sample(ids, data_key(stage_tag, step), BATCH, SEQ), batch_sharding)   # audit M1
             row, primal = execute(step, batch)
-            if stage_tag == 3 and step <= 3:
-                # INC-008 (E021): the first call may be followed by a recompilation while the first program is still
-                # loaded (6.3 GiB each); unload it after step 1 and record how many programs are cached.
-                try: size = program['step']._cache_size()
-                except Exception: size = None
-                rep.setdefault('jit_cache_sizes', []).append(size)
-                if step == 1:
-                    jax.clear_caches(); gc.collect()
+            if step == 1:
+                # INC-008: the step program does not donate its inputs, so the initial state stays on the devices as
+                # long as anything still references it. Record it before step 2 is loaded.
+                gc.collect()
+                REPORT[f'state_{report_key}'] = {'initial_state_leaves': len(initial), 'initial_state_alive': sum(r() is not None for r in initial),
+                                                 'hbm': mem_guard.hbm_stats(jax.local_devices())}
+                save_rpt()
             if not row['accepted'] and PROGRAM_FALLBACK and not program['fallback']:
                 try:                       # the rejected update left tr unchanged: these are the pre-step parameters
                     found = diagnose_failure(model, tr, fr, batch, probe, primal)
@@ -1427,7 +1427,8 @@ def run_pipeline():
         REPORT['status'] = 'COMPLETED'; save_rpt()
         return
     base_remat, REMAT = REMAT, S3_REMAT                 # read when the S3 step program is traced
-    tr3, op3, rep3 = run_stage('S3', grown_model, tr3, fr3, tx3, op3, S3_STEPS, train_ids, 'S3_warmup', 3, collect_gram=True,
+    s3_state = [tr3, op3]; del tr3, op3               # no reference to the initial state may stay in this frame
+    tr3, op3, rep3 = run_stage('S3', grown_model, s3_state.pop(0), fr3, tx3, s3_state.pop(0), S3_STEPS, train_ids, 'S3_warmup', 3, collect_gram=True,
                                eval_fn=lambda t: eval_ce(grown_model, t, fr3, val_ids), probe=probe)
     REMAT = base_remat
     REPORT['stages']['S3_warmup']['remat'] = S3_REMAT
