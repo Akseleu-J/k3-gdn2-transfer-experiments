@@ -222,6 +222,7 @@ jobs:
           assert r['stages']['S3_warmup']['status'] == 'COMPLETED' and r['stages']['S3_warmup']['remat'] is False
           st = r['state_S3_warmup']                                                  # INC-008: E021/E022 kept two copies
           assert st['initial_state_leaves'] > 0 and st['initial_state_alive'] == 0, st
+          assert all('elapsed_sec' in m for k in ('S1_base', 'S3_warmup') for m in r['stages'][k]['metrics'] if 'ce_val' in m)
           mem = r['S3_memory']
           assert mem['base_state_leaves'] > 0 and mem['base_state_alive'] == 0, mem     # INC-008
           PY
@@ -307,6 +308,13 @@ jobs:
           assert e23['total_budget_sec'] == 28800 and e23['preregistration']['refutation']      # 9 h session, 1 h reserve (gate G4)
           assert max(a['timeout_sec'] for a in e23['arms']) < e23['total_budget_sec']
           assert all(re.fullmatch(r'[A-Za-z0-9_-]+', a['name']) and all(k.startswith('K3_') for k in a['env']) for a in e23['arms'])
+          e24 = json.load(open('arms/2026-12-30_e024_depth_growth_point.json'))
+          assert [a['name'] for a in e24['arms']] == ['control8_10k_s0', 'direct16_10k_s0', 'staged_g1000_s0', 'staged_g3000_s0',
+                                                       'staged_g5000_s0', 'control8_10k_s1', 'direct16_10k_s1']
+          assert all(a['env']['K3_REMAT'] == 0 and 'K3_S3_REMAT' not in a['env'] and a['env']['K3_EVAL_EVERY'] == 500 for a in e24['arms'])
+          assert sum(a['timeout_sec'] for a in e24['arms']) <= e24['total_budget_sec'] == 28800
+          assert all(re.fullmatch(r'[A-Za-z0-9_-]+', a['name']) and all(k.startswith('K3_') for k in a['env']) for a in e24['arms'])
+          assert e24['preregistration']['next_package_rule']
           v2 = json.load(open('arms/2026-12-02_e017_v2.json'))
           names = [a['name'] for a in v2['arms']]
           assert len(names) == len(set(names)), 'duplicate arm names'

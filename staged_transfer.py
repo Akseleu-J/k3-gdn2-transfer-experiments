@@ -735,6 +735,7 @@ def run_stage(tag, model, tr, fr, tx, op, steps, ids, report_key, stage_tag, col
             if eval_fn is not None and (step in eval_at or (EVAL_EVERY and (step % EVAL_EVERY == 0 or step == steps))):
                 try:
                     row['ce_val'] = eval_fn(tr)
+                    row['elapsed_sec'] = time.monotonic() - t0     # stage time, evaluations included (E024, time to target)
                 except Exception as exc:                 # a curve point must not kill the arm; the end value is measured again
                     if 'RESOURCE_EXHAUSTED' not in str(exc): raise
                     row['ce_val_error'] = str(exc)[:200]
